@@ -275,14 +275,28 @@ public class WorkflowInstanceManager implements TransportServiceAware {
             return false;
         } catch (Exception e) {
             log.error("[Workflow-{}|{}] start workflow: {} failed.", wfInfo.getId(), wfInstanceId, wfInfo, e);
-            // 仅在仍归属当前 server（或无协议）且实例仍为 WAITING 时才将其收敛为 FAILED，避免覆盖切主后的新节点状态
-            boolean stillOwned = defaultProtocol == null || appInfoRepository.findCurrentServerById(wfInfo.getAppId())
-                    .map(owner -> StringUtils.isBlank(owner) || owner.equals(defaultProtocol.getAddress()))
-                    .orElse(true);
-            if (stillOwned) {
-                workflowInstanceInfoRepository.findByWfInstanceId(wfInstanceId)
-                        .filter(latest -> latest.getStatus() == WorkflowInstanceStatus.WAITING.getV())
-                        .ifPresent(latest -> handleWfInstanceFinalStatus(latest, e.getMessage(), WorkflowInstanceStatus.FAILED));
+            // 通过原子条件更新（WAITING + 归属权）收敛为 FAILED，避免回滚后被新主节点抢占时产生 Check-Then-Act 覆盖
+            long finishedTime = System.currentTimeMillis();
+            Date modifyTime = new Date();
+            int updated;
+            if (defaultProtocol != null) {
+                updated = workflowInstanceInfoRepository.failStartIfOwner(
+                        wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                        e.getMessage(), finishedTime, modifyTime, defaultProtocol.getAddress());
+            } else {
+                updated = workflowInstanceInfoRepository.failStartByStatus(
+                        wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                        e.getMessage(), finishedTime, modifyTime);
+            }
+            if (updated > 0) {
+                wfInstanceInfo.setStatus(WorkflowInstanceStatus.FAILED.getV());
+                wfInstanceInfo.setResult(e.getMessage());
+                wfInstanceInfo.setFinishedTime(finishedTime);
+                wfInstanceInfo.setGmtModified(modifyTime);
+                notifyWfInstanceFinalStatus(wfInstanceInfo, e.getMessage(), WorkflowInstanceStatus.FAILED);
+            } else {
+                log.warn("[Workflow-{}|{}] skip failing workflowInstance after rollback: already claimed or app({}) ownership transferred.",
+                        wfInfo.getId(), wfInstanceId, wfInfo.getAppId());
             }
             return false;
         }

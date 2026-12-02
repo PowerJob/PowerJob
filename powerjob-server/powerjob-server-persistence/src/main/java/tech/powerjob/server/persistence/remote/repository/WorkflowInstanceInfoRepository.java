@@ -70,4 +70,22 @@ public interface WorkflowInstanceInfoRepository extends JpaRepository<WorkflowIn
     int claimStartIfOwner(@Param("wfInstanceId") Long wfInstanceId, @Param("oldStatus") int oldStatus,
                           @Param("newStatus") int newStatus, @Param("modifyTime") Date modifyTime,
                           @Param("expectedServer") String expectedServer);
+
+    @Modifying
+    @Transactional(rollbackOn = Exception.class)
+    @Query(value = "update WorkflowInstanceInfoDO w set w.status = :newStatus, w.result = :result, w.finishedTime = :finishedTime, w.gmtModified = :modifyTime " +
+            "where w.wfInstanceId = :wfInstanceId and w.status = :oldStatus")
+    int failStartByStatus(@Param("wfInstanceId") Long wfInstanceId, @Param("oldStatus") int oldStatus,
+                          @Param("newStatus") int newStatus, @Param("result") String result,
+                          @Param("finishedTime") Long finishedTime, @Param("modifyTime") Date modifyTime);
+
+    @Modifying
+    @Transactional(rollbackOn = Exception.class)
+    @Query(value = "update WorkflowInstanceInfoDO w set w.status = :newStatus, w.result = :result, w.finishedTime = :finishedTime, w.gmtModified = :modifyTime " +
+            "where w.wfInstanceId = :wfInstanceId and w.status = :oldStatus " +
+            "and exists (select a.id from AppInfoDO a where a.id = w.appId and (a.currentServer is null or a.currentServer = '' or a.currentServer = :expectedServer))")
+    int failStartIfOwner(@Param("wfInstanceId") Long wfInstanceId, @Param("oldStatus") int oldStatus,
+                         @Param("newStatus") int newStatus, @Param("result") String result,
+                         @Param("finishedTime") Long finishedTime, @Param("modifyTime") Date modifyTime,
+                         @Param("expectedServer") String expectedServer);
 }

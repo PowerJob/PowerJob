@@ -161,12 +161,33 @@ class OwnershipFenceRepositoryTest {
         assertEquals(0, workflowInstanceInfoRepository.claimStartIfOwner(
                 2001L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(),
                 new Date(), "server-a:10010"));
+        // Cannot fail a WAITING workflow from wrong owner, nor after it has been claimed to RUNNING.
+        assertEquals(0, workflowInstanceInfoRepository.failStartIfOwner(
+                2001L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                "boom", 1L, new Date(), "server-a:10010"));
         assertEquals(1, workflowInstanceInfoRepository.claimStartIfOwner(
                 2001L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(),
                 new Date(), "server-b:10010"));
         assertEquals(0, workflowInstanceInfoRepository.claimStartIfOwner(
                 2001L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(),
                 new Date(), "server-b:10010"));
+        assertEquals(0, workflowInstanceInfoRepository.failStartIfOwner(
+                2001L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                "stale fail", 1L, new Date(), "server-b:10010"));
+
+        WorkflowInstanceInfoDO waitingWf = new WorkflowInstanceInfoDO();
+        waitingWf.setAppId(app.getId());
+        waitingWf.setWorkflowId(200L);
+        waitingWf.setWfInstanceId(2002L);
+        waitingWf.setStatus(WorkflowInstanceStatus.WAITING.getV());
+        waitingWf.setExpectedTriggerTime(System.currentTimeMillis());
+        waitingWf.setGmtCreate(new Date());
+        waitingWf.setGmtModified(new Date());
+        workflowInstanceInfoRepository.saveAndFlush(waitingWf);
+
+        assertEquals(1, workflowInstanceInfoRepository.failStartIfOwner(
+                2002L, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                "invalid node", 123L, new Date(), "server-b:10010"));
     }
 
     @Test
