@@ -30,10 +30,14 @@ import tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils;
 import tech.powerjob.server.core.alarm.AlarmCenter;
 import tech.powerjob.server.core.alarm.module.WorkflowInstanceAlarm;
 import tech.powerjob.server.persistence.remote.model.*;
+import tech.powerjob.server.persistence.remote.repository.AppInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.JobInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInstanceInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowNodeInfoRepository;
+import tech.powerjob.server.remote.aware.TransportServiceAware;
+import tech.powerjob.server.remote.transporter.ProtocolInfo;
+import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -51,11 +55,13 @@ import static tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils.isNo
 @Service
 @RequiredArgsConstructor
 @SuppressWarnings("squid:S1192")
-public class WorkflowInstanceManager {
+public class WorkflowInstanceManager implements TransportServiceAware {
 
     private final AlarmCenter alarmCenter;
 
     private final IdGenerateService idGenerateService;
+
+    private final AppInfoRepository appInfoRepository;
 
     private final JobInfoRepository jobInfoRepository;
 
@@ -68,6 +74,11 @@ public class WorkflowInstanceManager {
     private final WorkflowNodeInfoRepository workflowNodeInfoRepository;
 
     private final WorkflowNodeHandleService workflowNodeHandleService;
+
+    /**
+     * 基础组件通过 aware 注入，避免循环依赖
+     */
+    private TransportService transportService;
 
     /**
      * 创建工作流任务实例
@@ -218,19 +229,32 @@ public class WorkflowInstanceManager {
      * @param wfInstanceId 工作流任务实例ID
      */
     @UseCacheLock(type = "processWfInstance", key = "#wfInfo.getMaxWfInstanceNum() > 0 ? #wfInfo.getId() : #wfInstanceId", concurrencyLevel = 1024)
-    public void start(WorkflowInfoDO wfInfo, Long wfInstanceId) {
+    public boolean start(WorkflowInfoDO wfInfo, Long wfInstanceId) {
 
         Optional<WorkflowInstanceInfoDO> wfInstanceInfoOpt = workflowInstanceInfoRepository.findByWfInstanceId(wfInstanceId);
         if (!wfInstanceInfoOpt.isPresent()) {
             log.error("[WorkflowInstanceManager] can't find metadata by workflowInstanceId({}).", wfInstanceId);
-            return;
+            return false;
         }
         WorkflowInstanceInfoDO wfInstanceInfo = wfInstanceInfoOpt.get();
 
         // 不是等待中，不再继续执行（可能上一流程已经失败）
         if (wfInstanceInfo.getStatus() != WorkflowInstanceStatus.WAITING.getV()) {
             log.info("[Workflow-{}|{}] workflowInstance({}) needn't running any more.", wfInfo.getId(), wfInstanceId, wfInstanceInfo);
-            return;
+            return false;
+        }
+        // 仅允许当前归属 Server 启动工作流，避免主备切换后旧节点的时间轮任务抢先启动并触发失败
+        if (transportService != null) {
+            ProtocolInfo defaultProtocol = transportService.defaultProtocol();
+            if (defaultProtocol != null) {
+                String owner = appInfoRepository.findCurrentServerById(wfInfo.getAppId()).orElse(null);
+                String localServer = defaultProtocol.getAddress();
+                if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
+                    log.warn("[Workflow-{}|{}] skip start: app({}) is owned by server[{}], current server is [{}], leave workflow instance for the owner.",
+                            wfInfo.getId(), wfInstanceId, wfInfo.getAppId(), owner, localServer);
+                    return false;
+                }
+            }
         }
         // 最大实例数量 <= 0 表示不限制
         if (wfInfo.getMaxWfInstanceNum() > 0) {
@@ -238,7 +262,7 @@ public class WorkflowInstanceManager {
             int instanceConcurrency = workflowInstanceInfoRepository.countByWorkflowIdAndStatusIn(wfInfo.getId(), WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS);
             if (instanceConcurrency > wfInfo.getMaxWfInstanceNum()) {
                 handleWfInstanceFinalStatus(wfInstanceInfo, String.format(SystemInstanceResult.TOO_MANY_INSTANCES, instanceConcurrency, wfInfo.getMaxWfInstanceNum()), WorkflowInstanceStatus.FAILED);
-                return;
+                return false;
             }
         }
         try {
@@ -259,16 +283,18 @@ public class WorkflowInstanceManager {
                 wfInstanceInfo.setDag(JSON.toJSONString(dag));
                 log.warn("[Workflow-{}|{}] workflowInstance({}) needn't running ", wfInfo.getId(), wfInstanceId, wfInstanceInfo);
                 handleWfInstanceFinalStatus(wfInstanceInfo, SystemInstanceResult.NO_ENABLED_NODES, WorkflowInstanceStatus.SUCCEED);
-                return;
+                return true;
             }
             // 需要更新工作流实例状态
             wfInstanceInfo.setStatus(WorkflowInstanceStatus.RUNNING.getV());
             // 处理任务节点
             workflowNodeHandleService.handleTaskNodes(readyNodes, dag, wfInstanceInfo);
             log.info("[Workflow-{}|{}] start workflow successfully", wfInfo.getId(), wfInstanceId);
+            return true;
         } catch (Exception e) {
             log.error("[Workflow-{}|{}] start workflow: {} failed.", wfInfo.getId(), wfInstanceId, wfInfo, e);
             handleWfInstanceFinalStatus(wfInstanceInfo, e.getMessage(), WorkflowInstanceStatus.FAILED);
+            return false;
         }
     }
 
@@ -483,6 +509,11 @@ public class WorkflowInstanceManager {
             }
         }
         return true;
+    }
+
+    @Override
+    public void setTransportService(TransportService transportService) {
+        this.transportService = transportService;
     }
 
 }

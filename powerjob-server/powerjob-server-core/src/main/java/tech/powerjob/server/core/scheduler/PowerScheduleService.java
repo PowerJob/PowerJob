@@ -134,9 +134,6 @@ public class PowerScheduleService {
     public void cleanData() {
         try {
             final List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
-            if (allAppIds.isEmpty()) {
-                return;
-            }
             WorkerClusterManagerService.clean(allAppIds);
         } catch (Exception e) {
             log.error("[CleanData] clean data failed.", e);

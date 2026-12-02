@@ -4,6 +4,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.google.common.collect.Sets;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tech.powerjob.common.exception.PowerJobException;
@@ -43,15 +44,54 @@ public class ServerElectionService {
 
     private final int accurateSelectServerPercentage;
 
+    private final long pingTimeoutMs;
+
+    private final int pingMaxAttempts;
+
+    private final long pingRetryIntervalMs;
+
+    private final long electionMaxDurationMs;
+
     private static final int RETRY_TIMES = 10;
-    private static final long PING_TIMEOUT_MS = 1000;
+    private static final long DEFAULT_PING_TIMEOUT_MS = 1000;
+    private static final int DEFAULT_PING_MAX_ATTEMPTS = 2;
+    private static final long DEFAULT_PING_RETRY_INTERVAL_MS = 200;
+    private static final long DEFAULT_ELECTION_MAX_DURATION_MS = 4000;
     private static final String SERVER_ELECT_LOCK = "server_elect_%d";
 
-    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository,@Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage) {
+    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository, int accurateSelectServerPercentage) {
+        this(lockService, transportService, appInfoRepository, accurateSelectServerPercentage,
+                DEFAULT_PING_TIMEOUT_MS, DEFAULT_PING_MAX_ATTEMPTS, DEFAULT_PING_RETRY_INTERVAL_MS, DEFAULT_ELECTION_MAX_DURATION_MS);
+    }
+
+    public ServerElectionService(LockService lockService,
+                                 TransportService transportService,
+                                 AppInfoRepository appInfoRepository,
+                                 int accurateSelectServerPercentage,
+                                 long pingTimeoutMs,
+                                 int pingMaxAttempts,
+                                 long pingRetryIntervalMs) {
+        this(lockService, transportService, appInfoRepository, accurateSelectServerPercentage,
+                pingTimeoutMs, pingMaxAttempts, pingRetryIntervalMs, DEFAULT_ELECTION_MAX_DURATION_MS);
+    }
+
+    @Autowired
+    public ServerElectionService(LockService lockService,
+                                 TransportService transportService,
+                                 AppInfoRepository appInfoRepository,
+                                 @Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage,
+                                 @Value("${oms.server.election.ping-timeout-ms:1000}") long pingTimeoutMs,
+                                 @Value("${oms.server.election.ping-max-attempts:2}") int pingMaxAttempts,
+                                 @Value("${oms.server.election.ping-retry-interval-ms:200}") long pingRetryIntervalMs,
+                                 @Value("${oms.server.election.max-duration-ms:4000}") long electionMaxDurationMs) {
         this.lockService = lockService;
         this.transportService = transportService;
         this.appInfoRepository = appInfoRepository;
         this.accurateSelectServerPercentage = accurateSelectServerPercentage;
+        this.pingTimeoutMs = pingTimeoutMs > 0 ? pingTimeoutMs : DEFAULT_PING_TIMEOUT_MS;
+        this.pingMaxAttempts = pingMaxAttempts > 0 ? pingMaxAttempts : DEFAULT_PING_MAX_ATTEMPTS;
+        this.pingRetryIntervalMs = Math.max(0, pingRetryIntervalMs);
+        this.electionMaxDurationMs = electionMaxDurationMs > 0 ? electionMaxDurationMs : DEFAULT_ELECTION_MAX_DURATION_MS;
     }
 
     public String elect(ServerDiscoveryRequest request) {
@@ -74,8 +114,12 @@ public class ServerElectionService {
         final Long appId = discoveryRequest.getAppId();
         final String protocol = discoveryRequest.getProtocol();
         Set<String> downServerCache = Sets.newHashSet();
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(electionMaxDurationMs);
 
         for (int i = 0; i < RETRY_TIMES; i++) {
+            if (Thread.currentThread().isInterrupted() || (i > 0 && remainingMs(deadlineNanos) <= 0)) {
+                break;
+            }
 
             // 无锁获取当前数据库中的Server
             Optional<AppInfoDO> appInfoOpt = appInfoRepository.findById(appId);
@@ -84,18 +128,27 @@ public class ServerElectionService {
             }
             String appName = appInfoOpt.get().getAppName();
             String originServer = appInfoOpt.get().getCurrentServer();
-            String activeAddress = activeAddress(originServer, downServerCache, protocol);
+            String activeAddress = activeAddress(originServer, downServerCache, protocol, deadlineNanos);
             if (StringUtils.isNotEmpty(activeAddress)) {
                 return activeAddress;
+            }
+            if (Thread.currentThread().isInterrupted() || remainingMs(deadlineNanos) <= 0) {
+                break;
             }
 
             // 无可用Server，重新进行Server选举，需要加锁
             String lockName = String.format(SERVER_ELECT_LOCK, appId);
             boolean lockStatus = lockService.tryLock(lockName, 30000);
             if (!lockStatus) {
+                long sleepMs = Math.min(500L, remainingMs(deadlineNanos));
+                if (sleepMs <= 0) {
+                    break;
+                }
                 try {
-                    Thread.sleep(500);
-                }catch (Exception ignore) {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
                 continue;
             }
@@ -103,9 +156,17 @@ public class ServerElectionService {
 
                 // 可能上一台机器已经完成了Server选举，需要再次判断
                 AppInfoDO appInfo = appInfoRepository.findById(appId).orElseThrow(() -> new RuntimeException("impossible, unless we just lost our database."));
-                String address = activeAddress(appInfo.getCurrentServer(), downServerCache, protocol);
+                String currentServer = appInfo.getCurrentServer();
+                String address = activeAddress(currentServer, downServerCache, protocol, deadlineNanos);
                 if (StringUtils.isNotEmpty(address)) {
                     return address;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                if (StringUtils.isNotEmpty(currentServer) && !downServerCache.contains(currentServer)) {
+                    log.warn("[ServerElection] skip takeover for app(appId={}) because server[{}] was not confirmed down before budget exhaustion.", appId, currentServer);
+                    break;
                 }
 
                 // 篡位，如果本机存在协议，则作为Server调度该 worker
@@ -135,7 +196,7 @@ public class ServerElectionService {
      * @param protocol 协议，用于返回指定的地址
      * @return null or address（外部地址）
      */
-    private String activeAddress(String serverAddress, Set<String> downServerCache, String protocol) {
+    private String activeAddress(String serverAddress, Set<String> downServerCache, String protocol, long deadlineNanos) {
 
         if (downServerCache.contains(serverAddress)) {
             return null;
@@ -144,34 +205,73 @@ public class ServerElectionService {
             return null;
         }
 
-        Ping ping = new Ping();
-        ping.setCurrentTime(System.currentTimeMillis());
-
         URL targetUrl = ServerURLFactory.ping2Friend(serverAddress);
-        try {
-            AskResponse response = transportService.ask(transportService.defaultProtocol().getProtocol(), targetUrl, ping, AskResponse.class)
-                    .toCompletableFuture()
-                    .get(PING_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            if (response.isSuccess()) {
-                // 检测通过的是远程 server 的暴露地址，需要返回 worker 需要的协议地址
-                final JSONObject protocolInfo = JsonUtils.parseObject(response.getData(), JSONObject.class).getJSONObject(protocol);
-                if (protocolInfo != null) {
-                    downServerCache.remove(serverAddress);
-                    ProtocolInfo remoteProtocol = protocolInfo.toJavaObject(ProtocolInfo.class);
-                    log.info("[ServerElection] server[{}] is active, it will be the master, final protocol={}", serverAddress, remoteProtocol);
-                    // 4.3.3 升级 4.3.4 过程中，未升级的 server 还不存在 externalAddress，需要使用 address 兼容
-                    return Optional.ofNullable(remoteProtocol.getExternalAddress()).orElse(remoteProtocol.getAddress());
-                } else {
-                    log.warn("[ServerElection] server[{}] is active but don't have target protocol", serverAddress);
+        boolean confirmedUnavailable = false;
+        for (int attempt = 1; attempt <= pingMaxAttempts; attempt++) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            long budgetMs = remainingMs(deadlineNanos);
+            if (budgetMs <= 0) {
+                log.warn("[ServerElection] server[{}] ping aborted due to election duration budget exhausted", serverAddress);
+                break;
+            }
+            long attemptTimeoutMs = Math.min(pingTimeoutMs, budgetMs);
+            Ping ping = new Ping();
+            ping.setCurrentTime(System.currentTimeMillis());
+            try {
+                AskResponse response = transportService.ask(transportService.defaultProtocol().getProtocol(), targetUrl, ping, AskResponse.class)
+                        .toCompletableFuture()
+                        .get(attemptTimeoutMs, TimeUnit.MILLISECONDS);
+                if (response.isSuccess()) {
+                    // 检测通过的是远程 server 的暴露地址，需要返回 worker 需要的协议地址
+                    final JSONObject protocolInfo = JsonUtils.parseObject(response.getData(), JSONObject.class).getJSONObject(protocol);
+                    if (protocolInfo != null) {
+                        downServerCache.remove(serverAddress);
+                        ProtocolInfo remoteProtocol = protocolInfo.toJavaObject(ProtocolInfo.class);
+                        log.info("[ServerElection] server[{}] is active, it will be the master, final protocol={}", serverAddress, remoteProtocol);
+                        // 4.3.3 升级 4.3.4 过程中，未升级的 server 还不存在 externalAddress，需要使用 address 兼容
+                        return Optional.ofNullable(remoteProtocol.getExternalAddress()).orElse(remoteProtocol.getAddress());
+                    } else {
+                        log.warn("[ServerElection] server[{}] is active but don't have target protocol", serverAddress);
+                        confirmedUnavailable = true;
+                        break;
+                    }
+                }
+                confirmedUnavailable = true;
+                log.warn("[ServerElection] ping server[{}] failed on attempt {}/{}, response message={}", serverAddress, attempt, pingMaxAttempts, response.getMessage());
+            } catch (TimeoutException te) {
+                confirmedUnavailable = true;
+                log.warn("[ServerElection] server[{}] was down due to ping timeout on attempt {}/{}!", serverAddress, attempt, pingMaxAttempts);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                log.warn("[ServerElection] server[{}] ping interrupted!", serverAddress, ie);
+                break;
+            } catch (Exception e) {
+                confirmedUnavailable = true;
+                log.warn("[ServerElection] server[{}] was down with unknown case on attempt {}/{}!", serverAddress, attempt, pingMaxAttempts, e);
+            }
+            if (attempt < pingMaxAttempts && pingRetryIntervalMs > 0) {
+                long sleepMs = Math.min(pingRetryIntervalMs, remainingMs(deadlineNanos));
+                if (sleepMs <= 0) {
+                    break;
+                }
+                try {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
-        } catch (TimeoutException te) {
-            log.warn("[ServerElection] server[{}] was down due to ping timeout!", serverAddress);
-        } catch (Exception e) {
-            log.warn("[ServerElection] server[{}] was down with unknown case!", serverAddress, e);
         }
-        downServerCache.add(serverAddress);
+        if (confirmedUnavailable) {
+            downServerCache.add(serverAddress);
+        }
         return null;
+    }
+
+    private long remainingMs(long deadlineNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
     }
 
     private boolean accurate() {

@@ -22,7 +22,9 @@ import tech.powerjob.server.core.instance.InstanceMetadataService;
 import tech.powerjob.server.core.lock.UseCacheLock;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
+import tech.powerjob.server.persistence.remote.repository.AppInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
+import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.transporter.impl.ServerURLFactory;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -58,6 +60,8 @@ public class DispatchService {
     private final InstanceMetadataService instanceMetadataService;
 
     private final InstanceInfoRepository instanceInfoRepository;
+
+    private final AppInfoRepository appInfoRepository;
 
     private final TaskTrackerSelectorService taskTrackerSelectorService;
 
@@ -112,6 +116,17 @@ public class DispatchService {
         if (instanceInfo.getStatus() != WAITING_DISPATCH.getV()) {
             log.info("[Dispatcher-{}|{}] cancel dispatch due to instance has been dispatched", jobId, instanceId);
             return;
+        }
+        // 仅允许当前归属 Server 执行派发，避免主备切换后旧节点的时间轮任务误将实例置为 FAILED
+        ProtocolInfo defaultProtocol = transportService.defaultProtocol();
+        if (defaultProtocol != null) {
+            String owner = appInfoRepository.findCurrentServerById(instanceInfo.getAppId()).orElse(null);
+            String localServer = defaultProtocol.getAddress();
+            if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
+                log.warn("[Dispatcher-{}|{}] skip dispatch: app({}) is owned by server[{}], current server is [{}], leave instance for the owner.",
+                        jobId, instanceId, instanceInfo.getAppId(), owner, localServer);
+                return;
+            }
         }
         // 任务信息已经被删除
         if (jobInfo.getId() == null) {

@@ -45,7 +45,7 @@ class DeletedDefinitionRetryLifecycleTest {
                 metadata, instances, mock(WorkflowInstanceManager.class), workers));
         // Leave asynchronous log/alarm delivery outside this state-transition test.
         doNothing().when(manager).processFinishedInstance(anyLong(), any(), any(), any());
-        DispatchService dispatch = new DispatchService(transport, workers, manager, metadata, instances, selector);
+        DispatchService dispatch = new DispatchService(transport, workers, manager, metadata, instances, apps, selector);
         InstanceInfoDO instance = new InstanceInfoDO(); instance.setId(20L); instance.setInstanceId(40L);
         instance.setAppId(10L); instance.setJobId(30L); instance.setStatus(InstanceStatus.RUNNING.getV());
         instance.setRunningTimes(1L); instance.setLastReportTime(1L); instance.setTaskTrackerAddress("worker-one:27777");
