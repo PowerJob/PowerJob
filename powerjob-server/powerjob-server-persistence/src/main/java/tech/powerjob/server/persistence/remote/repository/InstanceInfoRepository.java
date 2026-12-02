@@ -64,6 +64,19 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
     @Query(value = "update InstanceInfoDO set status = :status, actualTriggerTime = :actualTriggerTime, finishedTime = :finishedTime, taskTrackerAddress = :taskTrackerAddress, result = :result,  gmtModified = :modifyTime where instanceId = :instanceId")
     int update4TriggerFailed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("finishedTime") long finishedTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("result") String result, @Param("modifyTime") Date modifyTime);
 
+    @Transactional(rollbackOn = Exception.class)
+    @Modifying
+    @Query(value = "update InstanceInfoDO i set i.status = :status, i.actualTriggerTime = :actualTriggerTime, i.finishedTime = :finishedTime, i.taskTrackerAddress = :taskTrackerAddress, i.result = :result, i.gmtModified = :modifyTime " +
+            "where i.instanceId = :instanceId and i.status = :oldStatus")
+    int update4TriggerFailedWithStatus(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("finishedTime") long finishedTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("result") String result, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus);
+
+    @Transactional(rollbackOn = Exception.class)
+    @Modifying
+    @Query(value = "update InstanceInfoDO i set i.status = :status, i.actualTriggerTime = :actualTriggerTime, i.finishedTime = :finishedTime, i.taskTrackerAddress = :taskTrackerAddress, i.result = :result, i.gmtModified = :modifyTime " +
+            "where i.instanceId = :instanceId and i.status = :oldStatus " +
+            "and exists (select a.id from AppInfoDO a where a.id = i.appId and (a.currentServer is null or a.currentServer = '' or a.currentServer = :expectedServer))")
+    int update4TriggerFailedIfOwner(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("finishedTime") long finishedTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("result") String result, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus, @Param("expectedServer") String expectedServer);
+
 
     /**
      * 更新任务执行记录内容（DispatchService专用）

@@ -46,7 +46,7 @@ class InstanceRunningTimeoutRetryTest {
         when(transport.defaultProtocol()).thenReturn(protocol);
         when(apps.listAppIdByCurrentServer(protocol.getAddress())).thenReturn(Collections.singletonList(10L));
         // Real redispatch code exercises the conditional state transition, not just a mocked call.
-        DispatchService dispatch = new DispatchService(transport, null, completion, null, instances, null);
+        DispatchService dispatch = new DispatchService(transport, null, completion, null, instances, apps, null);
         checker = new InstanceStatusCheckService(transport, dispatch, completion,
                 mock(WorkflowInstanceManager.class), apps, jobs, instances,
                 mock(WorkflowInfoRepository.class), mock(WorkflowInstanceInfoRepository.class));

@@ -33,6 +33,9 @@ public interface AppInfoRepository extends JpaRepository<AppInfoDO, Long>, JpaSp
     @Query(value = "select id from AppInfoDO where currentServer = :currentServer")
     List<Long> listAppIdByCurrentServer(@Param("currentServer")String currentServer);
 
+    @Query(value = "select currentServer from AppInfoDO where id = :id")
+    Optional<String> findCurrentServerById(@Param("id") Long id);
+
     List<AppInfoDO> findAllByNamespaceId(Long namespaceId);
 
 

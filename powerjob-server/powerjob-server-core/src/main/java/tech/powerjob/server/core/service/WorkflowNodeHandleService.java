@@ -45,8 +45,14 @@ public class WorkflowNodeHandleService {
      * 注意，上层调用方必须保证这里的 taskNodeList 不能为空
      */
     public void handleTaskNodes(List<PEWorkflowDAG.Node> taskNodeList, PEWorkflowDAG dag, WorkflowInstanceInfoDO wfInstanceInfo) {
+        createTaskNodes(taskNodeList, dag, wfInstanceInfo);
+        startTaskNodes(taskNodeList);
+    }
 
-        // 创建任务实例
+    /**
+     * 创建并持久化当前批次任务节点对应的实例及最新 DAG
+     */
+    public void createTaskNodes(List<PEWorkflowDAG.Node> taskNodeList, PEWorkflowDAG dag, WorkflowInstanceInfoDO wfInstanceInfo) {
         taskNodeList.forEach(taskNode -> {
             // 注意：这里必须保证任务实例全部创建成功，如果在这里创建实例部分失败，会导致 DAG 信息不会更新，已经生成的实例节点在工作流日志中没法展示
             TaskNodeHandler taskNodeHandler = (TaskNodeHandler) findMatchingHandler(taskNode);
@@ -56,13 +62,16 @@ public class WorkflowNodeHandleService {
         // 持久化工作流实例信息
         wfInstanceInfo.setDag(JSON.toJSONString(dag));
         workflowInstanceInfoRepository.saveAndFlush(wfInstanceInfo);
-        // 启动
+    }
+
+    /**
+     * 派发/启动已持久化的任务节点
+     */
+    public void startTaskNodes(List<PEWorkflowDAG.Node> taskNodeList) {
         taskNodeList.forEach(taskNode -> {
             TaskNodeHandler taskNodeHandler = (TaskNodeHandler) findMatchingHandler(taskNode);
             taskNodeHandler.startTaskInstance(taskNode);
         });
-
-
     }
 
     /**

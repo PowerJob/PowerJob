@@ -4,6 +4,7 @@ import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
@@ -22,6 +23,7 @@ import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo;
 import tech.powerjob.server.persistence.remote.repository.*;
+import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.*;
@@ -149,18 +151,32 @@ public class InstanceStatusCheckService {
 
         // 存在移除操作，需要重新创建集合，否则会导致外层抛出 NoSuchElementException: null
         List<Long> partAppIds = Lists.newArrayList(appIds);
+        Set<Long> attemptedInstanceIds = new HashSet<>();
 
         // 1. 检查等待 WAITING_DISPATCH 状态的任务
         long threshold = System.currentTimeMillis() - DISPATCH_TIMEOUT_MS;
         List<InstanceInfoDO> waitingDispatchInstances = instanceInfoRepository.findAllByAppIdInAndStatusAndExpectedTriggerTimeLessThan(partAppIds, InstanceStatus.WAITING_DISPATCH.getV(), threshold, PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         while (!waitingDispatchInstances.isEmpty()) {
             List<Long> overloadAppIdList = new ArrayList<>();
+            List<Long> nonOwnerOrStalledAppIdList = new ArrayList<>();
             long startTime = System.currentTimeMillis();
             // 按照 appId 分组处理，方便处理超载的逻辑
             Map<Long, List<InstanceInfoDO>> waitingDispatchInstancesMap = waitingDispatchInstances.stream().collect(Collectors.groupingBy(InstanceInfoDO::getAppId));
             for (Map.Entry<Long, List<InstanceInfoDO>> entry : waitingDispatchInstancesMap.entrySet()) {
                 final Long currentAppId = entry.getKey();
+                if (isOwnedByOtherServer(currentAppId)) {
+                    log.warn("[InstanceStatusChecker] app({}) is no longer owned by current server, skip check waiting dispatch instance", currentAppId);
+                    nonOwnerOrStalledAppIdList.add(currentAppId);
+                    continue;
+                }
                 final List<InstanceInfoDO> currentAppWaitingDispatchInstances = entry.getValue();
+                boolean hasUnattemptedInstance = currentAppWaitingDispatchInstances.stream()
+                        .anyMatch(instance -> !attemptedInstanceIds.contains(instance.getInstanceId()));
+                if (!hasUnattemptedInstance) {
+                    log.warn("[InstanceStatusChecker] waiting dispatch instances of app({}) made no state progress in current round, skip to avoid spin loop", currentAppId);
+                    nonOwnerOrStalledAppIdList.add(currentAppId);
+                    continue;
+                }
                 // collect job id
                 Set<Long> jobIds = currentAppWaitingDispatchInstances.stream().map(InstanceInfoDO::getJobId).collect(Collectors.toSet());
                 // query job info and map
@@ -183,15 +199,22 @@ public class InstanceStatusCheckService {
                         opt.ifPresent(instanceInfoDO -> updateFailedInstance(instanceInfoDO, SystemInstanceResult.CAN_NOT_FIND_JOB_INFO));
                     }
                 });
+                currentAppWaitingDispatchInstances.forEach(instance -> attemptedInstanceIds.add(instance.getInstanceId()));
                 threshold = System.currentTimeMillis() - DISPATCH_TIMEOUT_MS;
                 if (overloadFlag.get()) {
                     overloadAppIdList.add(currentAppId);
+                } else if (isOwnedByOtherServer(currentAppId)) {
+                    log.warn("[InstanceStatusChecker] app({}) ownership changed during check, skip remaining waiting dispatch instances", currentAppId);
+                    nonOwnerOrStalledAppIdList.add(currentAppId);
                 }
             }
             log.info("[InstanceStatusChecker] process {} task,use {} ms", waitingDispatchInstances.size(), System.currentTimeMillis() - startTime);
             if (!overloadAppIdList.isEmpty()) {
                 log.warn("[InstanceStatusChecker] app[{}] is overload, so skip check waiting dispatch instance", overloadAppIdList);
                 partAppIds.removeAll(overloadAppIdList);
+            }
+            if (!nonOwnerOrStalledAppIdList.isEmpty()) {
+                partAppIds.removeAll(nonOwnerOrStalledAppIdList);
             }
             if (partAppIds.isEmpty()) {
                 break;
@@ -276,12 +299,22 @@ public class InstanceStatusCheckService {
                 waitingWfInstanceList.forEach(wfInstance -> {
                     Optional<WorkflowInfoDO> workflowOpt = workflowInfoRepository.findById(wfInstance.getWorkflowId());
                     workflowOpt.ifPresent(workflowInfo -> {
-                        workflowInstanceManager.start(workflowInfo, wfInstance.getWfInstanceId());
-                        log.info("[Workflow-{}|{}] restart workflowInstance successfully~", workflowInfo.getId(), wfInstance.getWfInstanceId());
+                        if (workflowInstanceManager.start(workflowInfo, wfInstance.getWfInstanceId())) {
+                            log.info("[Workflow-{}|{}] restart workflowInstance successfully~", workflowInfo.getId(), wfInstance.getWfInstanceId());
+                        }
                     });
                 });
             }
         });
+    }
+
+    private boolean isOwnedByOtherServer(Long appId) {
+        ProtocolInfo defaultProtocol = transportService.defaultProtocol();
+        if (defaultProtocol == null) {
+            return false;
+        }
+        String owner = appInfoRepository.findCurrentServerById(appId).orElse(null);
+        return StringUtils.isNotBlank(owner) && !owner.equals(defaultProtocol.getAddress());
     }
 
     /**

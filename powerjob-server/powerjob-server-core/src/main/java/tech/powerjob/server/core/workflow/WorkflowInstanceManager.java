@@ -8,7 +8,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.BeanUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.WorkflowContextConstant;
 import tech.powerjob.common.enums.InstanceStatus;
@@ -30,10 +35,14 @@ import tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils;
 import tech.powerjob.server.core.alarm.AlarmCenter;
 import tech.powerjob.server.core.alarm.module.WorkflowInstanceAlarm;
 import tech.powerjob.server.persistence.remote.model.*;
+import tech.powerjob.server.persistence.remote.repository.AppInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.JobInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInstanceInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowNodeInfoRepository;
+import tech.powerjob.server.remote.aware.TransportServiceAware;
+import tech.powerjob.server.remote.transporter.ProtocolInfo;
+import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -51,11 +60,13 @@ import static tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils.isNo
 @Service
 @RequiredArgsConstructor
 @SuppressWarnings("squid:S1192")
-public class WorkflowInstanceManager {
+public class WorkflowInstanceManager implements TransportServiceAware {
 
     private final AlarmCenter alarmCenter;
 
     private final IdGenerateService idGenerateService;
+
+    private final AppInfoRepository appInfoRepository;
 
     private final JobInfoRepository jobInfoRepository;
 
@@ -68,6 +79,18 @@ public class WorkflowInstanceManager {
     private final WorkflowNodeInfoRepository workflowNodeInfoRepository;
 
     private final WorkflowNodeHandleService workflowNodeHandleService;
+
+    /**
+     * 基础组件通过 aware 注入，避免循环依赖
+     */
+    private TransportService transportService;
+
+    private TransactionTemplate remoteTransactionTemplate;
+
+    @Autowired(required = false)
+    public void setRemoteTransactionTemplate(@Qualifier("remoteTransactionTemplate") TransactionTemplate remoteTransactionTemplate) {
+        this.remoteTransactionTemplate = remoteTransactionTemplate;
+    }
 
     /**
      * 创建工作流任务实例
@@ -218,57 +241,165 @@ public class WorkflowInstanceManager {
      * @param wfInstanceId 工作流任务实例ID
      */
     @UseCacheLock(type = "processWfInstance", key = "#wfInfo.getMaxWfInstanceNum() > 0 ? #wfInfo.getId() : #wfInstanceId", concurrencyLevel = 1024)
-    public void start(WorkflowInfoDO wfInfo, Long wfInstanceId) {
+    public boolean start(WorkflowInfoDO wfInfo, Long wfInstanceId) {
 
         Optional<WorkflowInstanceInfoDO> wfInstanceInfoOpt = workflowInstanceInfoRepository.findByWfInstanceId(wfInstanceId);
         if (!wfInstanceInfoOpt.isPresent()) {
             log.error("[WorkflowInstanceManager] can't find metadata by workflowInstanceId({}).", wfInstanceId);
-            return;
+            return false;
         }
         WorkflowInstanceInfoDO wfInstanceInfo = wfInstanceInfoOpt.get();
 
         // 不是等待中，不再继续执行（可能上一流程已经失败）
         if (wfInstanceInfo.getStatus() != WorkflowInstanceStatus.WAITING.getV()) {
             log.info("[Workflow-{}|{}] workflowInstance({}) needn't running any more.", wfInfo.getId(), wfInstanceId, wfInstanceInfo);
-            return;
+            return false;
         }
+        // 仅允许当前归属 Server 启动工作流，避免主备切换后旧节点的时间轮任务抢先启动并触发失败
+        ProtocolInfo defaultProtocol = transportService != null ? transportService.defaultProtocol() : null;
+        if (defaultProtocol != null) {
+            String owner = appInfoRepository.findCurrentServerById(wfInfo.getAppId()).orElse(null);
+            String localServer = defaultProtocol.getAddress();
+            if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
+                log.warn("[Workflow-{}|{}] skip start: app({}) is owned by server[{}], current server is [{}], leave workflow instance for the owner.",
+                        wfInfo.getId(), wfInstanceId, wfInfo.getAppId(), owner, localServer);
+                return false;
+            }
+        }
+
+        WorkflowStartPlan startPlan;
+        try {
+            startPlan = executeInRemoteTransaction(() -> claimAndPrepareStart(wfInfo, wfInstanceInfo, defaultProtocol));
+        } catch (TransactionException | DataAccessException dbEx) {
+            log.error("[Workflow-{}|{}] start workflow failed due to database/transaction error, leave instance for recovery.", wfInfo.getId(), wfInstanceId, dbEx);
+            return false;
+        } catch (Exception e) {
+            log.error("[Workflow-{}|{}] start workflow: {} failed.", wfInfo.getId(), wfInstanceId, wfInfo, e);
+            // 通过原子条件更新（WAITING + 归属权）收敛为 FAILED，避免回滚后被新主节点抢占时产生 Check-Then-Act 覆盖
+            long finishedTime = System.currentTimeMillis();
+            Date modifyTime = new Date();
+            int updated;
+            if (defaultProtocol != null) {
+                updated = workflowInstanceInfoRepository.failStartIfOwner(
+                        wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                        e.getMessage(), finishedTime, modifyTime, defaultProtocol.getAddress());
+            } else {
+                updated = workflowInstanceInfoRepository.failStartByStatus(
+                        wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.FAILED.getV(),
+                        e.getMessage(), finishedTime, modifyTime);
+            }
+            if (updated > 0) {
+                wfInstanceInfo.setStatus(WorkflowInstanceStatus.FAILED.getV());
+                wfInstanceInfo.setResult(e.getMessage());
+                wfInstanceInfo.setFinishedTime(finishedTime);
+                wfInstanceInfo.setGmtModified(modifyTime);
+                notifyWfInstanceFinalStatus(wfInstanceInfo, e.getMessage(), WorkflowInstanceStatus.FAILED);
+            } else {
+                log.warn("[Workflow-{}|{}] skip failing workflowInstance after rollback: already claimed or app({}) ownership transferred.",
+                        wfInfo.getId(), wfInstanceId, wfInfo.getAppId());
+            }
+            return false;
+        }
+
+        if (startPlan == null || !startPlan.claimed) {
+            return false;
+        }
+        if (startPlan.finalStatus != null) {
+            notifyWfInstanceFinalStatus(wfInstanceInfo, startPlan.finalResult, startPlan.finalStatus);
+            return startPlan.started;
+        }
+        // 仅在 DB 事务提交（RUNNING 抢占 + 初始子实例 + DAG 持久化）之后才派发任务或启动子工作流
+        workflowNodeHandleService.startTaskNodes(startPlan.readyNodes);
+        log.info("[Workflow-{}|{}] start workflow successfully", wfInfo.getId(), wfInstanceId);
+        return true;
+    }
+
+    private WorkflowStartPlan claimAndPrepareStart(WorkflowInfoDO wfInfo, WorkflowInstanceInfoDO wfInstanceInfo, ProtocolInfo defaultProtocol) {
+        Long wfInstanceId = wfInstanceInfo.getWfInstanceId();
+        // 通过 DB 条件更新原子抢占启动权，并与后续控制节点处理、初始子任务创建及 DAG 持久化在同一事务内提交
+        Date claimTime = new Date();
+        int claimed;
+        if (defaultProtocol != null) {
+            claimed = workflowInstanceInfoRepository.claimStartIfOwner(
+                    wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(),
+                    claimTime, defaultProtocol.getAddress());
+        } else {
+            claimed = workflowInstanceInfoRepository.claimStartByStatus(
+                    wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(), claimTime);
+        }
+        if (claimed <= 0) {
+            log.warn("[Workflow-{}|{}] skip start: workflowInstance already claimed or app({}) ownership transferred.",
+                    wfInfo.getId(), wfInstanceId, wfInfo.getAppId());
+            return WorkflowStartPlan.notClaimed();
+        }
+        wfInstanceInfo.setStatus(WorkflowInstanceStatus.RUNNING.getV());
+        wfInstanceInfo.setGmtModified(claimTime);
         // 最大实例数量 <= 0 表示不限制
         if (wfInfo.getMaxWfInstanceNum() > 0) {
             // 并发度控制
             int instanceConcurrency = workflowInstanceInfoRepository.countByWorkflowIdAndStatusIn(wfInfo.getId(), WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS);
             if (instanceConcurrency > wfInfo.getMaxWfInstanceNum()) {
-                handleWfInstanceFinalStatus(wfInstanceInfo, String.format(SystemInstanceResult.TOO_MANY_INSTANCES, instanceConcurrency, wfInfo.getMaxWfInstanceNum()), WorkflowInstanceStatus.FAILED);
-                return;
+                String tooManyMsg = String.format(SystemInstanceResult.TOO_MANY_INSTANCES, instanceConcurrency, wfInfo.getMaxWfInstanceNum());
+                persistWfInstanceFinalStatus(wfInstanceInfo, tooManyMsg, WorkflowInstanceStatus.FAILED);
+                return WorkflowStartPlan.terminal(false, WorkflowInstanceStatus.FAILED, tooManyMsg);
             }
         }
-        try {
-            // 从实例中读取工作流信息
-            PEWorkflowDAG dag = JSON.parseObject(wfInstanceInfo.getDag(), PEWorkflowDAG.class);
-            // 根节点有可能被 disable
-            List<PEWorkflowDAG.Node> readyNodes = WorkflowDAGUtils.listReadyNodes(dag);
-            // 先处理其中的控制节点
-            List<PEWorkflowDAG.Node> controlNodes = findControlNodes(readyNodes);
-            while (!controlNodes.isEmpty()) {
-                workflowNodeHandleService.handleControlNodes(controlNodes, dag, wfInstanceInfo);
-                readyNodes = WorkflowDAGUtils.listReadyNodes(dag);
-                controlNodes = findControlNodes(readyNodes);
-            }
-            if (readyNodes.isEmpty()) {
-                // 没有就绪的节点（所有节点都被禁用）
-                wfInstanceInfo.setFinishedTime(System.currentTimeMillis());
-                wfInstanceInfo.setDag(JSON.toJSONString(dag));
-                log.warn("[Workflow-{}|{}] workflowInstance({}) needn't running ", wfInfo.getId(), wfInstanceId, wfInstanceInfo);
-                handleWfInstanceFinalStatus(wfInstanceInfo, SystemInstanceResult.NO_ENABLED_NODES, WorkflowInstanceStatus.SUCCEED);
-                return;
-            }
-            // 需要更新工作流实例状态
-            wfInstanceInfo.setStatus(WorkflowInstanceStatus.RUNNING.getV());
-            // 处理任务节点
-            workflowNodeHandleService.handleTaskNodes(readyNodes, dag, wfInstanceInfo);
-            log.info("[Workflow-{}|{}] start workflow successfully", wfInfo.getId(), wfInstanceId);
-        } catch (Exception e) {
-            log.error("[Workflow-{}|{}] start workflow: {} failed.", wfInfo.getId(), wfInstanceId, wfInfo, e);
-            handleWfInstanceFinalStatus(wfInstanceInfo, e.getMessage(), WorkflowInstanceStatus.FAILED);
+        // 从实例中读取工作流信息
+        PEWorkflowDAG dag = JSON.parseObject(wfInstanceInfo.getDag(), PEWorkflowDAG.class);
+        // 根节点有可能被 disable
+        List<PEWorkflowDAG.Node> readyNodes = WorkflowDAGUtils.listReadyNodes(dag);
+        // 先处理其中的控制节点
+        List<PEWorkflowDAG.Node> controlNodes = findControlNodes(readyNodes);
+        while (!controlNodes.isEmpty()) {
+            workflowNodeHandleService.handleControlNodes(controlNodes, dag, wfInstanceInfo);
+            readyNodes = WorkflowDAGUtils.listReadyNodes(dag);
+            controlNodes = findControlNodes(readyNodes);
+        }
+        if (readyNodes.isEmpty()) {
+            // 没有就绪的节点（所有节点都被禁用）
+            wfInstanceInfo.setDag(JSON.toJSONString(dag));
+            log.warn("[Workflow-{}|{}] workflowInstance({}) needn't running ", wfInfo.getId(), wfInstanceId, wfInstanceInfo);
+            persistWfInstanceFinalStatus(wfInstanceInfo, SystemInstanceResult.NO_ENABLED_NODES, WorkflowInstanceStatus.SUCCEED);
+            return WorkflowStartPlan.terminal(true, WorkflowInstanceStatus.SUCCEED, SystemInstanceResult.NO_ENABLED_NODES);
+        }
+        // 在事务内原子创建并持久化初始任务节点及最新 DAG
+        workflowNodeHandleService.createTaskNodes(readyNodes, dag, wfInstanceInfo);
+        return WorkflowStartPlan.ready(readyNodes);
+    }
+
+    private <T> T executeInRemoteTransaction(java.util.function.Supplier<T> action) {
+        if (remoteTransactionTemplate == null) {
+            return action.get();
+        }
+        return remoteTransactionTemplate.execute(status -> action.get());
+    }
+
+    private static final class WorkflowStartPlan {
+        private final boolean claimed;
+        private final boolean started;
+        private final List<PEWorkflowDAG.Node> readyNodes;
+        private final WorkflowInstanceStatus finalStatus;
+        private final String finalResult;
+
+        private WorkflowStartPlan(boolean claimed, boolean started, List<PEWorkflowDAG.Node> readyNodes,
+                                  WorkflowInstanceStatus finalStatus, String finalResult) {
+            this.claimed = claimed;
+            this.started = started;
+            this.readyNodes = readyNodes;
+            this.finalStatus = finalStatus;
+            this.finalResult = finalResult;
+        }
+
+        private static WorkflowStartPlan notClaimed() {
+            return new WorkflowStartPlan(false, false, null, null, null);
+        }
+
+        private static WorkflowStartPlan terminal(boolean started, WorkflowInstanceStatus finalStatus, String finalResult) {
+            return new WorkflowStartPlan(true, started, null, finalStatus, finalResult);
+        }
+
+        private static WorkflowStartPlan ready(List<PEWorkflowDAG.Node> readyNodes) {
+            return new WorkflowStartPlan(true, true, readyNodes, null, null);
         }
     }
 
@@ -430,12 +561,19 @@ public class WorkflowInstanceManager {
     }
 
     private void handleWfInstanceFinalStatus(WorkflowInstanceInfoDO wfInstance, String result, WorkflowInstanceStatus workflowInstanceStatus) {
+        persistWfInstanceFinalStatus(wfInstance, result, workflowInstanceStatus);
+        notifyWfInstanceFinalStatus(wfInstance, result, workflowInstanceStatus);
+    }
+
+    private void persistWfInstanceFinalStatus(WorkflowInstanceInfoDO wfInstance, String result, WorkflowInstanceStatus workflowInstanceStatus) {
         wfInstance.setStatus(workflowInstanceStatus.getV());
         wfInstance.setResult(result);
         wfInstance.setFinishedTime(System.currentTimeMillis());
         wfInstance.setGmtModified(new Date());
         workflowInstanceInfoRepository.saveAndFlush(wfInstance);
+    }
 
+    private void notifyWfInstanceFinalStatus(WorkflowInstanceInfoDO wfInstance, String result, WorkflowInstanceStatus workflowInstanceStatus) {
         // 处理子工作流
         if (wfInstance.getParentWfInstanceId() != null) {
             // 先处理上下文
@@ -483,6 +621,11 @@ public class WorkflowInstanceManager {
             }
         }
         return true;
+    }
+
+    @Override
+    public void setTransportService(TransportService transportService) {
+        this.transportService = transportService;
     }
 
 }
