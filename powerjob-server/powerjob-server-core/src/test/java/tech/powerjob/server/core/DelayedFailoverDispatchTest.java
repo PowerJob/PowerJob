@@ -4,6 +4,11 @@ import com.alibaba.fastjson.JSON;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.enums.InstanceStatus;
@@ -454,7 +459,69 @@ class DelayedFailoverDispatchTest {
 
         verify(newManager).start(wfInfo, 500L);
         assertEquals(WorkflowInstanceStatus.RUNNING.getV(), wfInstance.getStatus());
-        verify(nodeHandleService).handleTaskNodes(anyList(), any(), same(wfInstance));
+        InOrder inOrder = inOrder(nodeHandleService);
+        inOrder.verify(nodeHandleService).createTaskNodes(anyList(), any(), same(wfInstance));
+        inOrder.verify(nodeHandleService).startTaskNodes(anyList());
+    }
+
+    @Test
+    void workflowStartCommitsAtomicPrepareBeforeDispatchingAndKeepsWaitingOnDbError() {
+        AppInfoRepository apps = mock(AppInfoRepository.class);
+        WorkflowInstanceInfoRepository wfInstances = mock(WorkflowInstanceInfoRepository.class);
+        WorkflowNodeHandleService nodeHandleService = mock(WorkflowNodeHandleService.class);
+        TransportService transport = mock(TransportService.class);
+
+        when(transport.defaultProtocol()).thenReturn(protocol("server-a:10010"));
+        when(apps.findCurrentServerById(10L)).thenReturn(Optional.of("server-a:10010"));
+        when(wfInstances.claimStartIfOwner(eq(500L), eq(WorkflowInstanceStatus.WAITING.getV()),
+                eq(WorkflowInstanceStatus.RUNNING.getV()), any(), eq("server-a:10010"))).thenReturn(1);
+
+        PEWorkflowDAG.Node rootNode = new PEWorkflowDAG.Node()
+                .setNodeId(1L)
+                .setNodeType(WorkflowNodeType.JOB.getCode())
+                .setJobId(30L)
+                .setEnable(true)
+                .setStatus(InstanceStatus.WAITING_DISPATCH.getV());
+        PEWorkflowDAG dag = new PEWorkflowDAG(Collections.singletonList(rootNode), Collections.emptyList());
+
+        WorkflowInfoDO wfInfo = new WorkflowInfoDO();
+        wfInfo.setId(50L);
+        wfInfo.setAppId(10L);
+        wfInfo.setMaxWfInstanceNum(0);
+
+        WorkflowInstanceInfoDO wfInstance = new WorkflowInstanceInfoDO();
+        wfInstance.setWfInstanceId(500L);
+        wfInstance.setWorkflowId(50L);
+        wfInstance.setAppId(10L);
+        wfInstance.setStatus(WorkflowInstanceStatus.WAITING.getV());
+        wfInstance.setDag(JSON.toJSONString(dag));
+        when(wfInstances.findByWfInstanceId(500L)).thenReturn(Optional.of(wfInstance));
+
+        PlatformTransactionManager txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        TransactionTemplate txTemplate = new TransactionTemplate(txManager);
+
+        WorkflowInstanceManager manager = new WorkflowInstanceManager(mock(AlarmCenter.class), mock(IdGenerateService.class),
+                apps, mock(JobInfoRepository.class), mock(UserService.class), mock(WorkflowInfoRepository.class),
+                wfInstances, mock(WorkflowNodeInfoRepository.class), nodeHandleService);
+        manager.setTransportService(transport);
+        manager.setRemoteTransactionTemplate(txTemplate);
+
+        assertTrue(manager.start(wfInfo, 500L));
+        InOrder commitOrder = inOrder(nodeHandleService, txManager);
+        commitOrder.verify(nodeHandleService).createTaskNodes(anyList(), any(), same(wfInstance));
+        commitOrder.verify(txManager).commit(any());
+        commitOrder.verify(nodeHandleService).startTaskNodes(anyList());
+
+        // Now simulate DB error inside createTaskNodes: tx rolls back, startTaskNodes is never called, and WAITING is not overwritten with FAILED.
+        wfInstance.setStatus(WorkflowInstanceStatus.WAITING.getV());
+        doThrow(new DataAccessResourceFailureException("db transient error"))
+                .when(nodeHandleService).createTaskNodes(anyList(), any(), same(wfInstance));
+
+        assertFalse(manager.start(wfInfo, 500L));
+        verify(txManager).rollback(any());
+        verify(nodeHandleService, times(1)).startTaskNodes(anyList());
+        verify(wfInstances, never()).saveAndFlush(any());
     }
 
     @Test

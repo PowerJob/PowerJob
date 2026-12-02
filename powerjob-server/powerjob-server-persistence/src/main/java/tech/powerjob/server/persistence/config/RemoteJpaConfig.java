@@ -13,6 +13,7 @@ import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.util.Map;
@@ -79,5 +80,10 @@ public class RemoteJpaConfig {
     @Bean(name = "remoteTransactionManager")
     public PlatformTransactionManager initRemoteTransactionManager(@Qualifier("remoteEntityManagerFactory") LocalContainerEntityManagerFactoryBean localContainerEntityManagerFactoryBean) {
         return new JpaTransactionManager(Objects.requireNonNull(localContainerEntityManagerFactoryBean.getObject()));
+    }
+
+    @Bean(name = "remoteTransactionTemplate")
+    public TransactionTemplate initRemoteTransactionTemplate(@Qualifier("remoteTransactionManager") PlatformTransactionManager ptm) {
+        return new TransactionTemplate(ptm);
     }
 }
