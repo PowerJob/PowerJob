@@ -4,6 +4,7 @@ import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import javax.transaction.Transactional;
 import java.util.Date;
@@ -53,4 +54,20 @@ public interface WorkflowInstanceInfoRepository extends JpaRepository<WorkflowIn
      * @return 工作流实例列表
      */
     List<WorkflowInstanceInfoDO> findByAppIdInAndStatusAndExpectedTriggerTimeLessThan(List<Long> appIds, int status, long time);
+
+    @Modifying
+    @Transactional(rollbackOn = Exception.class)
+    @Query(value = "update WorkflowInstanceInfoDO w set w.status = :newStatus, w.gmtModified = :modifyTime " +
+            "where w.wfInstanceId = :wfInstanceId and w.status = :oldStatus")
+    int claimStartByStatus(@Param("wfInstanceId") Long wfInstanceId, @Param("oldStatus") int oldStatus,
+                           @Param("newStatus") int newStatus, @Param("modifyTime") Date modifyTime);
+
+    @Modifying
+    @Transactional(rollbackOn = Exception.class)
+    @Query(value = "update WorkflowInstanceInfoDO w set w.status = :newStatus, w.gmtModified = :modifyTime " +
+            "where w.wfInstanceId = :wfInstanceId and w.status = :oldStatus " +
+            "and exists (select a.id from AppInfoDO a where a.id = w.appId and (a.currentServer is null or a.currentServer = '' or a.currentServer = :expectedServer))")
+    int claimStartIfOwner(@Param("wfInstanceId") Long wfInstanceId, @Param("oldStatus") int oldStatus,
+                          @Param("newStatus") int newStatus, @Param("modifyTime") Date modifyTime,
+                          @Param("expectedServer") String expectedServer);
 }

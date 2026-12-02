@@ -119,28 +119,22 @@ public class DispatchService {
         }
         // 仅允许当前归属 Server 执行派发，避免主备切换后旧节点的时间轮任务误将实例置为 FAILED
         ProtocolInfo defaultProtocol = transportService.defaultProtocol();
-        if (defaultProtocol != null) {
-            String owner = appInfoRepository.findCurrentServerById(instanceInfo.getAppId()).orElse(null);
-            String localServer = defaultProtocol.getAddress();
-            if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
-                log.warn("[Dispatcher-{}|{}] skip dispatch: app({}) is owned by server[{}], current server is [{}], leave instance for the owner.",
-                        jobId, instanceId, instanceInfo.getAppId(), owner, localServer);
-                return;
-            }
+        if (isOwnedByOtherServer(instanceInfo.getAppId(), defaultProtocol, jobId, instanceId)) {
+            return;
         }
+        Date now = new Date();
+        long current = System.currentTimeMillis();
         // 任务信息已经被删除
         if (jobInfo.getId() == null) {
             log.warn("[Dispatcher-{}|{}] cancel dispatch due to job(id={}) has been deleted!", jobId, instanceId, jobId);
-            instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, "can't find job by id " + jobId);
+            failDispatchIfOwner(instanceInfo, "can't find job by id " + jobId, now, current, defaultProtocol);
             return;
         }
 
-        Date now = new Date();
         String dbInstanceParams = instanceInfo.getInstanceParams() == null ? "" : instanceInfo.getInstanceParams();
         log.info("[Dispatcher-{}|{}] start to dispatch job: {};instancePrams: {}.", jobId, instanceId, jobInfo, dbInstanceParams);
 
         // 查询当前运行的实例数
-        long current = System.currentTimeMillis();
         Integer maxInstanceNum = jobInfo.getMaxInstanceNum();
         // 秒级任务只派发到一台机器，具体的 maxInstanceNum 由 TaskTracker 控制
         if (TimeExpressionType.FREQUENT_TYPES.contains(jobInfo.getTimeExpressionType())) {
@@ -156,8 +150,7 @@ public class DispatchService {
             if (runningInstanceCount >= maxInstanceNum) {
                 String result = String.format(SystemInstanceResult.TOO_MANY_INSTANCES, runningInstanceCount, maxInstanceNum);
                 log.warn("[Dispatcher-{}|{}] cancel dispatch job due to too much instance is running ({} > {}).", jobId, instanceId, runningInstanceCount, maxInstanceNum);
-                instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, result, now);
-                instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, result);
+                failDispatchIfOwner(instanceInfo, result, now, current, defaultProtocol);
                 return;
             }
         }
@@ -167,9 +160,7 @@ public class DispatchService {
 
         if (CollectionUtils.isEmpty(suitableWorkers)) {
             log.warn("[Dispatcher-{}|{}] cancel dispatch job due to no worker available", jobId, instanceId);
-            instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, SystemInstanceResult.NO_WORKER_AVAILABLE, now);
-
-            instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, SystemInstanceResult.NO_WORKER_AVAILABLE);
+            failDispatchIfOwner(instanceInfo, SystemInstanceResult.NO_WORKER_AVAILABLE, now, current, defaultProtocol);
             return;
         }
         // 判断是否超载，在所有可用 worker 超载的情况下直接跳过当前任务
@@ -178,6 +169,9 @@ public class DispatchService {
             // 直接取消派发，减少一次数据库 io
             overloadOptional.ifPresent(booleanHolder -> booleanHolder.set(true));
             log.warn("[Dispatcher-{}|{}] cancel to dispatch job due to all worker is overload", jobId, instanceId);
+            return;
+        }
+        if (isOwnedByOtherServer(instanceInfo.getAppId(), defaultProtocol, jobId, instanceId)) {
             return;
         }
         List<String> workerIpList = suitableWorkers.stream().map(WorkerInfo::getAddress).collect(Collectors.toList());
@@ -208,6 +202,41 @@ public class DispatchService {
             res.add(suitableWorker);
         }
         return res;
+    }
+
+    private boolean isOwnedByOtherServer(Long appId, ProtocolInfo defaultProtocol, Long jobId, Long instanceId) {
+        if (defaultProtocol == null) {
+            return false;
+        }
+        String owner = appInfoRepository.findCurrentServerById(appId).orElse(null);
+        String localServer = defaultProtocol.getAddress();
+        if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
+            log.warn("[Dispatcher-{}|{}] skip dispatch: app({}) is owned by server[{}], current server is [{}], leave instance for the owner.",
+                    jobId, instanceId, appId, owner, localServer);
+            return true;
+        }
+        return false;
+    }
+
+    private void failDispatchIfOwner(InstanceInfoDO instanceInfo, String result, Date now, long current, ProtocolInfo defaultProtocol) {
+        int updated;
+        if (defaultProtocol != null) {
+            updated = instanceInfoRepository.update4TriggerFailedIfOwner(
+                    instanceInfo.getInstanceId(), FAILED.getV(), current, current,
+                    RemoteConstant.EMPTY_ADDRESS, result, now,
+                    instanceInfo.getStatus(), defaultProtocol.getAddress());
+        } else {
+            updated = instanceInfoRepository.update4TriggerFailedWithStatus(
+                    instanceInfo.getInstanceId(), FAILED.getV(), current, current,
+                    RemoteConstant.EMPTY_ADDRESS, result, now,
+                    instanceInfo.getStatus());
+        }
+        if (updated <= 0) {
+            log.warn("[Dispatcher-{}|{}] skip failing instance: state changed or app({}) ownership transferred during dispatch.",
+                    instanceInfo.getJobId(), instanceInfo.getInstanceId(), instanceInfo.getAppId());
+            return;
+        }
+        instanceManager.processFinishedInstance(instanceInfo.getInstanceId(), instanceInfo.getWfInstanceId(), FAILED, result);
     }
 
     /**

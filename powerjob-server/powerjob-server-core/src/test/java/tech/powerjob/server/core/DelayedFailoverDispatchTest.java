@@ -181,6 +181,9 @@ class DelayedFailoverDispatchTest {
 
         // Case 1: local server is the owner
         when(apps.findCurrentServerById(10L)).thenReturn(Optional.of("server-a:10010"));
+        when(instances.update4TriggerFailedIfOwner(eq(40L), eq(InstanceStatus.FAILED.getV()),
+                anyLong(), anyLong(), anyString(), eq(SystemInstanceResult.NO_WORKER_AVAILABLE), any(),
+                eq(InstanceStatus.WAITING_DISPATCH.getV()), eq("server-a:10010"))).thenReturn(1);
         DispatchService dispatcher = new DispatchService(transport, workers, instanceManager, mock(InstanceMetadataService.class),
                 instances, apps, mock(TaskTrackerSelectorService.class));
         dispatcher.dispatch(job, 40L, Optional.empty(), Optional.empty());
@@ -189,9 +192,40 @@ class DelayedFailoverDispatchTest {
         when(apps.findCurrentServerById(10L)).thenReturn(Optional.empty());
         dispatcher.dispatch(job, 40L, Optional.empty(), Optional.empty());
 
-        verify(instances, times(2)).update4TriggerFailed(eq(40L), eq(InstanceStatus.FAILED.getV()),
-                anyLong(), anyLong(), anyString(), eq(SystemInstanceResult.NO_WORKER_AVAILABLE), any());
+        verify(instances, times(2)).update4TriggerFailedIfOwner(eq(40L), eq(InstanceStatus.FAILED.getV()),
+                anyLong(), anyLong(), anyString(), eq(SystemInstanceResult.NO_WORKER_AVAILABLE), any(),
+                eq(InstanceStatus.WAITING_DISPATCH.getV()), eq("server-a:10010"));
         verify(instanceManager, times(2)).processFinishedInstance(40L, null, InstanceStatus.FAILED, SystemInstanceResult.NO_WORKER_AVAILABLE);
+    }
+
+    @Test
+    void failureFencePreventsTerminalSideEffectsAfterMidDispatchFailover() {
+        InstanceInfoRepository instances = mock(InstanceInfoRepository.class);
+        AppInfoRepository apps = mock(AppInfoRepository.class);
+        InstanceManager instanceManager = mock(InstanceManager.class);
+        TransportService transport = mock(TransportService.class);
+        WorkerClusterQueryService workers = mock(WorkerClusterQueryService.class);
+
+        when(transport.defaultProtocol()).thenReturn(protocol("server-a:10010"));
+        // Pre-check still sees server-a, then ownership flips before DB failure write executes.
+        when(apps.findCurrentServerById(10L)).thenReturn(Optional.of("server-a:10010"));
+        when(workers.geAvailableWorkers(any())).thenReturn(Collections.emptyList());
+        when(instances.update4TriggerFailedIfOwner(eq(40L), eq(InstanceStatus.FAILED.getV()),
+                anyLong(), anyLong(), anyString(), eq(SystemInstanceResult.NO_WORKER_AVAILABLE), any(),
+                eq(InstanceStatus.WAITING_DISPATCH.getV()), eq("server-a:10010"))).thenReturn(0);
+
+        JobInfoDO job = buildJob(10L, 30L);
+        InstanceInfoDO instance = buildWaitingInstance(10L, 30L, 40L);
+        when(instances.findByInstanceId(40L)).thenReturn(instance);
+
+        DispatchService dispatcher = new DispatchService(transport, workers, instanceManager, mock(InstanceMetadataService.class),
+                instances, apps, mock(TaskTrackerSelectorService.class));
+        dispatcher.dispatch(job, 40L, Optional.empty(), Optional.empty());
+
+        verify(instances).update4TriggerFailedIfOwner(eq(40L), eq(InstanceStatus.FAILED.getV()),
+                anyLong(), anyLong(), anyString(), eq(SystemInstanceResult.NO_WORKER_AVAILABLE), any(),
+                eq(InstanceStatus.WAITING_DISPATCH.getV()), eq("server-a:10010"));
+        verify(instanceManager, never()).processFinishedInstance(anyLong(), any(), any(), any());
     }
 
     @Test
@@ -405,6 +439,8 @@ class DelayedFailoverDispatchTest {
 
         // Phase 2: new owner server-b restarts the WAITING workflow instance and start() returns true.
         when(apps.listAppIdByCurrentServer("server-b:10010")).thenReturn(Collections.singletonList(10L));
+        when(wfInstances.claimStartIfOwner(eq(500L), eq(WorkflowInstanceStatus.WAITING.getV()),
+                eq(WorkflowInstanceStatus.RUNNING.getV()), any(), eq("server-b:10010"))).thenReturn(1);
         WorkflowInstanceManager newManager = spy(new WorkflowInstanceManager(mock(AlarmCenter.class), mock(IdGenerateService.class),
                 apps, mock(JobInfoRepository.class), mock(UserService.class), workflows,
                 wfInstances, mock(WorkflowNodeInfoRepository.class), nodeHandleService));
@@ -419,6 +455,43 @@ class DelayedFailoverDispatchTest {
         verify(newManager).start(wfInfo, 500L);
         assertEquals(WorkflowInstanceStatus.RUNNING.getV(), wfInstance.getStatus());
         verify(nodeHandleService).handleTaskNodes(anyList(), any(), same(wfInstance));
+    }
+
+    @Test
+    void workflowStartSkipsSideEffectsWhenDatabaseClaimFailsAfterFailover() {
+        AppInfoRepository apps = mock(AppInfoRepository.class);
+        WorkflowInstanceInfoRepository wfInstances = mock(WorkflowInstanceInfoRepository.class);
+        WorkflowNodeHandleService nodeHandleService = mock(WorkflowNodeHandleService.class);
+        TransportService transport = mock(TransportService.class);
+
+        when(transport.defaultProtocol()).thenReturn(protocol("server-a:10010"));
+        when(apps.findCurrentServerById(10L)).thenReturn(Optional.of("server-a:10010"));
+        when(wfInstances.claimStartIfOwner(eq(500L), eq(WorkflowInstanceStatus.WAITING.getV()),
+                eq(WorkflowInstanceStatus.RUNNING.getV()), any(), eq("server-a:10010"))).thenReturn(0);
+
+        WorkflowInfoDO wfInfo = new WorkflowInfoDO();
+        wfInfo.setId(50L);
+        wfInfo.setAppId(10L);
+        wfInfo.setMaxWfInstanceNum(0);
+
+        WorkflowInstanceInfoDO wfInstance = new WorkflowInstanceInfoDO();
+        wfInstance.setWfInstanceId(500L);
+        wfInstance.setWorkflowId(50L);
+        wfInstance.setAppId(10L);
+        wfInstance.setStatus(WorkflowInstanceStatus.WAITING.getV());
+        when(wfInstances.findByWfInstanceId(500L)).thenReturn(Optional.of(wfInstance));
+
+        WorkflowInstanceManager manager = new WorkflowInstanceManager(mock(AlarmCenter.class), mock(IdGenerateService.class),
+                apps, mock(JobInfoRepository.class), mock(UserService.class), mock(WorkflowInfoRepository.class),
+                wfInstances, mock(WorkflowNodeInfoRepository.class), nodeHandleService);
+        manager.setTransportService(transport);
+
+        boolean started = manager.start(wfInfo, 500L);
+
+        assertFalse(started);
+        assertEquals(WorkflowInstanceStatus.WAITING.getV(), wfInstance.getStatus());
+        verifyNoInteractions(nodeHandleService);
+        verify(wfInstances, never()).saveAndFlush(any());
     }
 
     private static ProtocolInfo protocol(String address) {

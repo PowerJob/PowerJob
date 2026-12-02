@@ -308,6 +308,50 @@ class ServerElectionServiceTest {
         verify(lockService, never()).tryLock(anyString(), anyLong());
     }
 
+    @Test
+    void insufficientRemainingBudgetSkipsShortenedTimeoutAndAvoidsFalseFailover() {
+        LockService lockService = mock(LockService.class);
+        TransportService transport = mock(TransportService.class);
+        AppInfoRepository apps = mock(AppInfoRepository.class);
+
+        ProtocolInfo localDefault = protocol("server-b:10010");
+        when(transport.defaultProtocol()).thenReturn(localDefault);
+        when(transport.allProtocols()).thenReturn(Collections.singletonMap("HTTP", localDefault));
+
+        AppInfoDO initialApp = new AppInfoDO();
+        initialApp.setId(10L);
+        initialApp.setAppName("app-10");
+        initialApp.setCurrentServer("server-a:10010");
+
+        AppInfoDO updatedByServerC = new AppInfoDO();
+        updatedByServerC.setId(10L);
+        updatedByServerC.setAppName("app-10");
+        updatedByServerC.setCurrentServer("server-c:10010");
+
+        // Initial check consumes ~120ms for server-a; lock recheck still has ~80ms > 0 (but < 120ms pingTimeoutMs)
+        // when server-c becomes currentServer. It must NOT issue a shortened 80ms ping or take over server-c.
+        when(apps.findById(10L)).thenReturn(Optional.of(initialApp), Optional.of(updatedByServerC));
+        when(lockService.tryLock("server_elect_10", 30000L)).thenReturn(true);
+
+        CompletableFuture<AskResponse> neverCompletes = new CompletableFuture<>();
+        when(transport.ask(eq("HTTP"), any(), any(Ping.class), eq(AskResponse.class)))
+                .thenReturn(neverCompletes);
+
+        ServerElectionService electionService = new ServerElectionService(
+                lockService, transport, apps, 100, 120L, 1, 0L, 200L);
+
+        ServerDiscoveryRequest request = new ServerDiscoveryRequest()
+                .setAppId(10L)
+                .setProtocol("HTTP")
+                .setCurrentServer("server-a:10010");
+
+        assertThrows(PowerJobException.class, () -> electionService.elect(request));
+        assertEquals("server-c:10010", updatedByServerC.getCurrentServer());
+        verify(transport, times(1)).ask(eq("HTTP"), any(), any(Ping.class), eq(AskResponse.class));
+        verify(apps, never()).saveAndFlush(any());
+        verify(lockService).unlock("server_elect_10");
+    }
+
     private static ProtocolInfo protocol(String address) {
         ProtocolInfo protocol = new ProtocolInfo();
         protocol.setAddress(address);

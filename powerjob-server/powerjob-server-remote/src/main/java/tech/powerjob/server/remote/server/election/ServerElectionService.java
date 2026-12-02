@@ -206,23 +206,24 @@ public class ServerElectionService {
         }
 
         URL targetUrl = ServerURLFactory.ping2Friend(serverAddress);
-        boolean confirmedUnavailable = false;
+        int completeAttempts = 0;
+        boolean deterministicFailure = false;
         for (int attempt = 1; attempt <= pingMaxAttempts; attempt++) {
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
             long budgetMs = remainingMs(deadlineNanos);
-            if (budgetMs <= 0) {
-                log.warn("[ServerElection] server[{}] ping aborted due to election duration budget exhausted", serverAddress);
+            if (budgetMs < pingTimeoutMs) {
+                log.warn("[ServerElection] server[{}] ping aborted due to insufficient remaining election budget({}ms < {}ms)",
+                        serverAddress, budgetMs, pingTimeoutMs);
                 break;
             }
-            long attemptTimeoutMs = Math.min(pingTimeoutMs, budgetMs);
             Ping ping = new Ping();
             ping.setCurrentTime(System.currentTimeMillis());
             try {
                 AskResponse response = transportService.ask(transportService.defaultProtocol().getProtocol(), targetUrl, ping, AskResponse.class)
                         .toCompletableFuture()
-                        .get(attemptTimeoutMs, TimeUnit.MILLISECONDS);
+                        .get(pingTimeoutMs, TimeUnit.MILLISECONDS);
                 if (response.isSuccess()) {
                     // 检测通过的是远程 server 的暴露地址，需要返回 worker 需要的协议地址
                     final JSONObject protocolInfo = JsonUtils.parseObject(response.getData(), JSONObject.class).getJSONObject(protocol);
@@ -234,21 +235,21 @@ public class ServerElectionService {
                         return Optional.ofNullable(remoteProtocol.getExternalAddress()).orElse(remoteProtocol.getAddress());
                     } else {
                         log.warn("[ServerElection] server[{}] is active but don't have target protocol", serverAddress);
-                        confirmedUnavailable = true;
+                        deterministicFailure = true;
                         break;
                     }
                 }
-                confirmedUnavailable = true;
+                completeAttempts++;
                 log.warn("[ServerElection] ping server[{}] failed on attempt {}/{}, response message={}", serverAddress, attempt, pingMaxAttempts, response.getMessage());
             } catch (TimeoutException te) {
-                confirmedUnavailable = true;
+                completeAttempts++;
                 log.warn("[ServerElection] server[{}] was down due to ping timeout on attempt {}/{}!", serverAddress, attempt, pingMaxAttempts);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 log.warn("[ServerElection] server[{}] ping interrupted!", serverAddress, ie);
                 break;
             } catch (Exception e) {
-                confirmedUnavailable = true;
+                completeAttempts++;
                 log.warn("[ServerElection] server[{}] was down with unknown case on attempt {}/{}!", serverAddress, attempt, pingMaxAttempts, e);
             }
             if (attempt < pingMaxAttempts && pingRetryIntervalMs > 0) {
@@ -264,7 +265,7 @@ public class ServerElectionService {
                 }
             }
         }
-        if (confirmedUnavailable) {
+        if (deterministicFailure || completeAttempts >= pingMaxAttempts) {
             downServerCache.add(serverAddress);
         }
         return null;

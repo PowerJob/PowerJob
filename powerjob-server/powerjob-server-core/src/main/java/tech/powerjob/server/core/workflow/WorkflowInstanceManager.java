@@ -244,18 +244,34 @@ public class WorkflowInstanceManager implements TransportServiceAware {
             return false;
         }
         // 仅允许当前归属 Server 启动工作流，避免主备切换后旧节点的时间轮任务抢先启动并触发失败
-        if (transportService != null) {
-            ProtocolInfo defaultProtocol = transportService.defaultProtocol();
-            if (defaultProtocol != null) {
-                String owner = appInfoRepository.findCurrentServerById(wfInfo.getAppId()).orElse(null);
-                String localServer = defaultProtocol.getAddress();
-                if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
-                    log.warn("[Workflow-{}|{}] skip start: app({}) is owned by server[{}], current server is [{}], leave workflow instance for the owner.",
-                            wfInfo.getId(), wfInstanceId, wfInfo.getAppId(), owner, localServer);
-                    return false;
-                }
+        ProtocolInfo defaultProtocol = transportService != null ? transportService.defaultProtocol() : null;
+        if (defaultProtocol != null) {
+            String owner = appInfoRepository.findCurrentServerById(wfInfo.getAppId()).orElse(null);
+            String localServer = defaultProtocol.getAddress();
+            if (StringUtils.isNotBlank(owner) && !owner.equals(localServer)) {
+                log.warn("[Workflow-{}|{}] skip start: app({}) is owned by server[{}], current server is [{}], leave workflow instance for the owner.",
+                        wfInfo.getId(), wfInstanceId, wfInfo.getAppId(), owner, localServer);
+                return false;
             }
         }
+        // 通过 DB 条件更新原子抢占启动权，防止主备切换并发窗口内双节点同时创建子任务并覆盖 DAG
+        Date claimTime = new Date();
+        int claimed;
+        if (defaultProtocol != null) {
+            claimed = workflowInstanceInfoRepository.claimStartIfOwner(
+                    wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(),
+                    claimTime, defaultProtocol.getAddress());
+        } else {
+            claimed = workflowInstanceInfoRepository.claimStartByStatus(
+                    wfInstanceId, WorkflowInstanceStatus.WAITING.getV(), WorkflowInstanceStatus.RUNNING.getV(), claimTime);
+        }
+        if (claimed <= 0) {
+            log.warn("[Workflow-{}|{}] skip start: workflowInstance already claimed or app({}) ownership transferred.",
+                    wfInfo.getId(), wfInstanceId, wfInfo.getAppId());
+            return false;
+        }
+        wfInstanceInfo.setStatus(WorkflowInstanceStatus.RUNNING.getV());
+        wfInstanceInfo.setGmtModified(claimTime);
         // 最大实例数量 <= 0 表示不限制
         if (wfInfo.getMaxWfInstanceNum() > 0) {
             // 并发度控制
