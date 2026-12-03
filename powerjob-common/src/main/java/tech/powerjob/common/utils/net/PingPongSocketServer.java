@@ -57,7 +57,21 @@ public class PingPongSocketServer implements PingPongServer {
     @Override
     public void close() throws IOException {
         terminated = true;
-        CommonUtils.executeIgnoreException(() -> serverSocket.close());
-        thread.interrupt();
+        // initialize 失败时两个字段均为 null（如端口被占用），直接 close 会抛 NPE
+        if (serverSocket != null) {
+            CommonUtils.executeIgnoreException(() -> serverSocket.close());
+        }
+        if (thread != null) {
+            thread.interrupt();
+        }
+    }
+
+    @Override
+    public int getBoundPort() {
+        try {
+            return serverSocket == null ? 0 : serverSocket.getLocalPort();
+        } catch (Exception e) {
+            return 0;
+        }
     }
 }

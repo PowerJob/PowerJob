@@ -2,6 +2,7 @@ package tech.powerjob.worker.common.utils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import tech.powerjob.common.PowerJobDKey;
 import tech.powerjob.common.response.ResultDTO;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.common.utils.HttpUtils;
@@ -29,12 +30,25 @@ public class WorkerNetUtils {
      * @return 本机IP
      */
     public static String parseLocalBindIp(int port, List<String> serverAddress) {
+
+        // 显式指定本机地址时直接采用，跳过连通性探测（配置：-Dpowerjob.network.local.address）
+        String specifiedAddress = System.getProperty(PowerJobDKey.BIND_LOCAL_ADDRESS);
+        if (StringUtils.isNotEmpty(specifiedAddress)) {
+            log.info("[WorkerNetUtils] use local address from[{}] without probing: {}", PowerJobDKey.BIND_LOCAL_ADDRESS, specifiedAddress);
+            return specifiedAddress;
+        }
+
         PingPongServer pingPongServer = null;
 
         try {
             pingPongServer = new PingPongSocketServer();
-            pingPongServer.initialize(port);
-            log.info("[WorkerNetUtils] initialize PingPongSocketServer successfully~");
+            // 关键：在内核临时端口（0）上探测，而不是 worker 自己的业务端口。
+            // 探测连接由本端主动关闭，会在业务端口上残留 TCP 状态（TIME_WAIT 等），
+            // 导致随后正式绑定同一端口时抛 BindException: Address already in use
+            // （上游 issue #169，2021 年起存在）。临时端口与业务端口互不相干，彻底规避。
+            pingPongServer.initialize(0);
+            int probePort = pingPongServer.getBoundPort();
+            log.info("[WorkerNetUtils] initialize PingPongSocketServer successfully~ (probe on ephemeral port {})", probePort);
 
             return NetUtils.getLocalHostWithNetworkInterfaceChecker(((networkInterface, inetAddress) -> {
 
@@ -45,7 +59,7 @@ public class WorkerNetUtils {
 
                 String workerIp = inetAddress.getHostAddress();
                 for (String address : serverAddress) {
-                    String url = String.format(SERVER_CONNECTIVITY_CHECK_URL_PATTERN, address, workerIp, port);
+                    String url = String.format(SERVER_CONNECTIVITY_CHECK_URL_PATTERN, address, workerIp, probePort);
                     try {
                         String resp = HttpUtils.get(url);
                         log.info("[WorkerNetUtils] [networkInterface:{},inetAddress:{}] check connectivity by url[{}], response: {}", networkInterface, inetAddress, url, resp);
