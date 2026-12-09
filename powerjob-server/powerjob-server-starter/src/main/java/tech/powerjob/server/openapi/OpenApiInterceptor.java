@@ -34,24 +34,36 @@ public class OpenApiInterceptor implements HandlerInterceptor {
     private OpenApiSecurityService openApiSecurityService;
 
     /**
-     * 4.x 及前序版本的 OpenAPI 均为携带 auth 的必要参数，直接开启鉴权功能会导致之前的服务全部报错
-     * 因此提供功能开关给到使用者，若无安全影响，可展示关闭鉴权功能，等 client 升级完毕后再打开鉴权
+     * 4.x 及前序版本的 OpenAPI 均为携带 auth 的必要参数，因此保留了关闭鉴权的开关供旧客户端过渡。
+     * 但关闭鉴权只适用于只读接口：写接口会创建/执行作业，必须始终验证调用方身份。
      */
-    @Value("${oms.auth.openapi.enable:false}")
-    private boolean enableOpenApiAuth;
+    @Value("${oms.auth.openapi.enable:true}")
+    private boolean enableOpenApiAuth = true;
 
     private static final Set<String> IGNORE_OPEN_API_PATH = Sets.newHashSet(OpenAPIConstant.ASSERT, OpenAPIConstant.AUTH_APP);
+
+    private static final Set<String> MUTATING_OPEN_API_PATH = Sets.newHashSet(
+            OpenAPIConstant.SAVE_JOB, OpenAPIConstant.COPY_JOB, OpenAPIConstant.DISABLE_JOB,
+            OpenAPIConstant.ENABLE_JOB, OpenAPIConstant.DELETE_JOB, OpenAPIConstant.RUN_JOB,
+            OpenAPIConstant.RUN_JOB2, OpenAPIConstant.STOP_INSTANCE, OpenAPIConstant.CANCEL_INSTANCE,
+            OpenAPIConstant.RETRY_INSTANCE, OpenAPIConstant.SAVE_WORKFLOW, OpenAPIConstant.COPY_WORKFLOW,
+            OpenAPIConstant.DISABLE_WORKFLOW, OpenAPIConstant.ENABLE_WORKFLOW, OpenAPIConstant.DELETE_WORKFLOW,
+            OpenAPIConstant.RUN_WORKFLOW, OpenAPIConstant.SAVE_WORKFLOW_NODE,
+            OpenAPIConstant.STOP_WORKFLOW_INSTANCE, OpenAPIConstant.RETRY_WORKFLOW_INSTANCE,
+            OpenAPIConstant.MARK_WORKFLOW_NODE_AS_SUCCESS);
 
     @Override
     public boolean preHandle(@NonNull HttpServletRequest request, @NonNull HttpServletResponse response, @NonNull Object handler) throws Exception {
 
-        if (!enableOpenApiAuth) {
+        String requestURI = request.getRequestURI();
+
+        // 关闭鉴权仅对旧版只读调用生效；写接口始终要求鉴权
+        if (!enableOpenApiAuth && !isMutatingPath(requestURI)) {
             response.addHeader(OpenAPIConstant.RESPONSE_HEADER_AUTH_STATUS, Boolean.TRUE.toString());
             return true;
         }
 
         // 鉴权类请求跳过拦截
-        String requestURI = request.getRequestURI();
         for (String endPath : IGNORE_OPEN_API_PATH) {
             if (requestURI.endsWith(endPath)) {
                 return true;
@@ -75,6 +87,15 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         }
 
         return true;
+    }
+
+    private boolean isMutatingPath(String requestURI) {
+        for (String path : MUTATING_OPEN_API_PATH) {
+            if (requestURI.endsWith(path)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @SneakyThrows
