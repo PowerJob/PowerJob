@@ -35,25 +35,26 @@ public class OhMyClassLoader extends URLClassLoader {
     public void load(String packageName) throws Exception {
         URL[] urLs = getURLs();
         for (URL jarURL : urLs) {
-            JarFile jarFile = new JarFile(new File(jarURL.toURI()));
-            Enumeration<JarEntry> entries = jarFile.entries();
-            while (entries.hasMoreElements()) {
-                JarEntry jarEntry = entries.nextElement();
-                if (jarEntry.isDirectory()) {
-                    continue;
-                }
-                String name = jarEntry.getName();
-                if (!name.endsWith(".class")) {
-                    continue;
-                }
+            try (JarFile jarFile = new JarFile(new File(jarURL.toURI()))) {
+                Enumeration<JarEntry> entries = jarFile.entries();
+                while (entries.hasMoreElements()) {
+                    JarEntry jarEntry = entries.nextElement();
+                    if (jarEntry.isDirectory()) {
+                        continue;
+                    }
+                    String name = jarEntry.getName();
+                    if (!name.endsWith(".class")) {
+                        continue;
+                    }
 
-                // 转换 org/spring/AAA.class -> org.spring.AAA
-                String tmp = name.substring(0, name.length() - 6);
-                String res = StringUtils.replace(tmp, "/", ".");
+                    // 转换 org/spring/AAA.class -> org.spring.AAA
+                    String tmp = name.substring(0, name.length() - 6);
+                    String res = StringUtils.replace(tmp, "/", ".");
 
-                if (res.startsWith(packageName)) {
-                    loadClass(res);
-                    log.info("[OhMyClassLoader] load class({}) successfully.", res);
+                    if (res.startsWith(packageName)) {
+                        loadClass(res);
+                        log.info("[OhMyClassLoader] load class({}) successfully.", res);
+                    }
                 }
             }
         }
