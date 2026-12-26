@@ -26,6 +26,10 @@ public class BriefInstanceInfo {
      * 总共执行的次数（用于重试判断）
      */
     private Long runningTimes;
+    /**
+     * 该任务实例所属的工作流实例 ID，仅工作流任务存在
+     */
+    private Long wfInstanceId;
 
 
     public BriefInstanceInfo(Long appId, Long id, Long jobId, Long instanceId) {
@@ -35,11 +39,12 @@ public class BriefInstanceInfo {
         this.instanceId = instanceId;
     }
 
-    public BriefInstanceInfo(Long appId, Long id, Long jobId, Long instanceId, Long runningTimes) {
+    public BriefInstanceInfo(Long appId, Long id, Long jobId, Long instanceId, Long runningTimes, Long wfInstanceId) {
         this.appId = appId;
         this.id = id;
         this.jobId = jobId;
         this.instanceId = instanceId;
         this.runningTimes = runningTimes;
+        this.wfInstanceId = wfInstanceId;
     }
 }

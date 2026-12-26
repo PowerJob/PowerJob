@@ -16,6 +16,7 @@ import tech.powerjob.server.core.service.impl.job.JobServiceImpl;
 import tech.powerjob.server.core.workflow.WorkflowInstanceManager;
 import tech.powerjob.server.persistence.remote.model.*;
 import tech.powerjob.server.persistence.remote.repository.*;
+import tech.powerjob.server.remote.server.election.AppOwnershipService;
 import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -45,7 +46,7 @@ class DeletedDefinitionRetryLifecycleTest {
                 metadata, instances, mock(WorkflowInstanceManager.class), workers));
         // Leave asynchronous log/alarm delivery outside this state-transition test.
         doNothing().when(manager).processFinishedInstance(anyLong(), any(), any(), any());
-        DispatchService dispatch = new DispatchService(transport, workers, manager, metadata, instances, selector);
+        DispatchService dispatch = new DispatchService(transport, workers, manager, metadata, instances, mock(AppOwnershipService.class), selector);
         InstanceInfoDO instance = new InstanceInfoDO(); instance.setId(20L); instance.setInstanceId(40L);
         instance.setAppId(10L); instance.setJobId(30L); instance.setStatus(InstanceStatus.RUNNING.getV());
         instance.setRunningTimes(1L); instance.setLastReportTime(1L); instance.setTaskTrackerAddress("worker-one:27777");
@@ -82,7 +83,7 @@ class DeletedDefinitionRetryLifecycleTest {
             when(instances.update4TriggerSucceed(eq(40L), eq(InstanceStatus.WAITING_WORKER_RECEIVE.getV()), anyLong(), eq(worker.getAddress()), any(), eq(InstanceStatus.WAITING_DISPATCH.getV())))
                     .thenAnswer(call -> { instance.setStatus(call.getArgument(1)); instance.setTaskTrackerAddress(call.getArgument(3)); return 1; });
             InstanceStatusCheckService checker = new InstanceStatusCheckService(transport, dispatch, manager,
-                    mock(WorkflowInstanceManager.class), apps, jobs, instances,
+                    mock(WorkflowInstanceManager.class), mock(AppOwnershipService.class), apps, jobs, instances,
                     mock(WorkflowInfoRepository.class), mock(WorkflowInstanceInfoRepository.class));
             checker.checkWaitingDispatchInstance();
             assertEquals(InstanceStatus.WAITING_WORKER_RECEIVE.getV(), instance.getStatus());

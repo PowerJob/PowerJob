@@ -64,4 +64,15 @@ public class JobConverter {
         return jobInfoDTO;
     }
 
+    /**
+     * 转换为工作流任务（返回副本，不修改原有的任务定义）
+     * 工作流中的任务由工作流驱动，需要洗去自身的时间表达式类型，否则固定频率的任务会被当作秒级任务执行，永远无法结束
+     */
+    public static JobInfoDO convert2WorkflowJob(JobInfoDO jobInfoDO) {
+        JobInfoDO workflowJob = new JobInfoDO();
+        BeanUtils.copyProperties(jobInfoDO, workflowJob);
+        workflowJob.setTimeExpressionType(TimeExpressionType.WORKFLOW.getV());
+        return workflowJob;
+    }
+
 }

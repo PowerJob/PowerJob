@@ -15,6 +15,7 @@ import tech.powerjob.server.common.Holder;
 import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.server.core.DispatchService;
 import tech.powerjob.server.core.instance.InstanceManager;
+import tech.powerjob.server.core.service.impl.job.JobConverter;
 import tech.powerjob.server.core.workflow.WorkflowInstanceManager;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
@@ -22,6 +23,7 @@ import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo;
 import tech.powerjob.server.persistence.remote.repository.*;
+import tech.powerjob.server.remote.server.election.AppOwnershipService;
 import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.*;
@@ -55,6 +57,8 @@ public class InstanceStatusCheckService {
     private final InstanceManager instanceManager;
 
     private final WorkflowInstanceManager workflowInstanceManager;
+
+    private final AppOwnershipService appOwnershipService;
 
     private final AppInfoRepository appInfoRepository;
 
@@ -109,10 +113,10 @@ public class InstanceStatusCheckService {
      */
     public void checkWaitingWorkerReceiveInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
-        // 查询 DB 获取该 Server 需要负责的 AppGroup
-        List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
+        // 根据超时未上报判断失联，因此只检查归属权已经稳定的 AppGroup，避免将切换（重启）期间的上报中断误判为超时
+        List<Long> allAppIds = appOwnershipService.listStableOwnedAppIds();
         if (CollectionUtils.isEmpty(allAppIds)) {
-            log.info("[InstanceStatusChecker] current server has no app's job to check");
+            log.info("[InstanceStatusChecker] current server has no stable owned app's job to check");
             return;
         }
         try {
@@ -138,7 +142,8 @@ public class InstanceStatusCheckService {
         }
         try {
             // 检查 RUNNING 状态的任务（一定时间没收到 TaskTracker 的状态报告，视为失败）
-            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(this::handleRunningInstance);
+            Set<Long> stableAppIds = new HashSet<>(appOwnershipService.listStableOwnedAppIds());
+            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(partAppIds -> handleRunningInstance(partAppIds, stableAppIds));
         } catch (Exception e) {
             log.error("[InstanceStatusChecker] RunningInstance status check failed.", e);
         }
@@ -175,8 +180,10 @@ public class InstanceStatusCheckService {
                     }
                     Optional<JobInfoDO> jobInfoOpt = Optional.ofNullable(jobInfoMap.get(instance.getJobId()));
                     if (jobInfoOpt.isPresent()) {
+                        // 工作流节点需要与首次派发（JobNodeHandler）保持一致
+                        JobInfoDO jobInfo = instance.getWfInstanceId() == null ? jobInfoOpt.get() : JobConverter.convert2WorkflowJob(jobInfoOpt.get());
                         // 处理等待派发的任务没有必要再重置一次状态，减少 io 次数
-                        dispatchService.dispatch(jobInfoOpt.get(), instance.getInstanceId(), Optional.of(instance), Optional.of(overloadFlag));
+                        dispatchService.dispatch(jobInfo, instance.getInstanceId(), Optional.of(instance), Optional.of(overloadFlag));
                     } else {
                         log.warn("[InstanceStatusChecker] can't find job by jobId[{}], so redispatch failed, failed instance: {}", instance.getJobId(), instance);
                         final Optional<InstanceInfoDO> opt = instanceInfoRepository.findById(instance.getId());
@@ -184,13 +191,14 @@ public class InstanceStatusCheckService {
                     }
                 });
                 threshold = System.currentTimeMillis() - DISPATCH_TIMEOUT_MS;
-                if (overloadFlag.get()) {
+                // 归属权尚未稳定时，没有可用 worker 的实例会保持等待派发状态，每轮只处理一批，避免死循环
+                if (overloadFlag.get() || !appOwnershipService.isStableOwner(currentAppId, System.currentTimeMillis())) {
                     overloadAppIdList.add(currentAppId);
                 }
             }
             log.info("[InstanceStatusChecker] process {} task,use {} ms", waitingDispatchInstances.size(), System.currentTimeMillis() - startTime);
             if (!overloadAppIdList.isEmpty()) {
-                log.warn("[InstanceStatusChecker] app[{}] is overload, so skip check waiting dispatch instance", overloadAppIdList);
+                log.warn("[InstanceStatusChecker] app[{}] is overload or its ownership isn't stable yet, so skip check waiting dispatch instance", overloadAppIdList);
                 partAppIds.removeAll(overloadAppIdList);
             }
             if (partAppIds.isEmpty()) {
@@ -217,7 +225,9 @@ public class InstanceStatusCheckService {
         }
     }
 
-    private void handleRunningInstance(List<Long> partAppIds) {
+    private void handleRunningInstance(List<Long> appIds, Set<Long> stableAppIds) {
+        // 存在移除操作，需要重新创建集合
+        List<Long> partAppIds = Lists.newArrayList(appIds);
         // 3. 检查 RUNNING 状态的任务（一定时间没收到 TaskTracker 的状态报告，视为失败）
         long threshold = System.currentTimeMillis() - RUNNING_TIMEOUT_MS;
         List<BriefInstanceInfo> failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), new Date(threshold), PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
@@ -229,15 +239,20 @@ public class InstanceStatusCheckService {
             log.warn("[InstanceStatusCheckService] find some instances have not received status report for a long time : {}", failedInstances.stream().map(BriefInstanceInfo::getInstanceId).collect(Collectors.toList()));
             failedInstances.forEach(instance -> {
                 Optional<JobInfoDO> jobInfoOpt = Optional.ofNullable(jobInfoMap.get(instance.getJobId()));
+                // 工作流中的任务均按普通任务执行，与自身的时间表达式类型无关
+                boolean isFrequentJob = instance.getWfInstanceId() == null && jobInfoOpt.isPresent() && TimeExpressionType.FREQUENT_TYPES.contains(jobInfoOpt.get().getTimeExpressionType());
+                // 归属权尚未稳定时，上报中断可能只是切换（重启）导致的，不能视为失败。秒级任务除外：worker 持续找不到 server 时会主动停止秒级任务，需要尽快重新调度
+                if (!isFrequentJob && !stableAppIds.contains(instance.getAppId())) {
+                    return;
+                }
                 if (!jobInfoOpt.isPresent()) {
                     final Optional<InstanceInfoDO> opt = instanceInfoRepository.findById(instance.getId());
                     opt.ifPresent(e -> updateFailedInstance(e, SystemInstanceResult.REPORT_TIMEOUT));
                     return;
                 }
-                TimeExpressionType timeExpressionType = TimeExpressionType.of(jobInfoOpt.get().getTimeExpressionType());
                 SwitchableStatus switchableStatus = SwitchableStatus.of(jobInfoOpt.get().getStatus());
                 // 如果任务已关闭，则不进行重试，将任务置为失败即可；秒级任务也直接置为失败，由派发器重新调度
-                if (switchableStatus != SwitchableStatus.ENABLE || TimeExpressionType.FREQUENT_TYPES.contains(timeExpressionType.getV())) {
+                if (switchableStatus != SwitchableStatus.ENABLE || isFrequentJob) {
                     final Optional<InstanceInfoDO> opt = instanceInfoRepository.findById(instance.getId());
                     opt.ifPresent(e -> updateFailedInstance(e, SystemInstanceResult.REPORT_TIMEOUT));
                     return;
@@ -250,6 +265,11 @@ public class InstanceStatusCheckService {
                     opt.ifPresent(e -> updateFailedInstance(e, SystemInstanceResult.REPORT_TIMEOUT));
                 }
             });
+            // 归属权尚未稳定的应用存在被保留的实例，每轮只处理一批，避免死循环
+            partAppIds.retainAll(stableAppIds);
+            if (partAppIds.isEmpty()) {
+                break;
+            }
             threshold = System.currentTimeMillis() - RUNNING_TIMEOUT_MS;
             failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), new Date(threshold), PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         }
