@@ -254,6 +254,15 @@ public class WorkflowInstanceManager {
                 controlNodes = findControlNodes(readyNodes);
             }
             if (readyNodes.isEmpty()) {
+                if (!isFinish(dag)) {
+                    // 没有就绪的节点，但仍有节点在运行（如标记成功后重试时并行节点未结束），
+                    // 等待运行中的节点完成后由 move 触发后续节点，不能误判为全部禁用而成功结束
+                    wfInstanceInfo.setStatus(WorkflowInstanceStatus.RUNNING.getV());
+                    wfInstanceInfo.setDag(JSON.toJSONString(dag));
+                    workflowInstanceInfoRepository.saveAndFlush(wfInstanceInfo);
+                    log.info("[Workflow-{}|{}] no ready node yet, keep workflow running until running nodes finish", wfInfo.getId(), wfInstanceId);
+                    return;
+                }
                 // 没有就绪的节点（所有节点都被禁用）
                 wfInstanceInfo.setFinishedTime(System.currentTimeMillis());
                 wfInstanceInfo.setDag(JSON.toJSONString(dag));
