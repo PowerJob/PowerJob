@@ -4,7 +4,6 @@ import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.BeanUtils;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
@@ -16,6 +15,7 @@ import tech.powerjob.server.common.Holder;
 import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.server.core.DispatchService;
 import tech.powerjob.server.core.instance.InstanceManager;
+import tech.powerjob.server.core.service.impl.job.JobConverter;
 import tech.powerjob.server.core.workflow.WorkflowInstanceManager;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
@@ -179,13 +179,8 @@ public class InstanceStatusCheckService {
                     }
                     Optional<JobInfoDO> jobInfoOpt = Optional.ofNullable(jobInfoMap.get(instance.getJobId()));
                     if (jobInfoOpt.isPresent()) {
-                        JobInfoDO jobInfo = jobInfoOpt.get();
-                        if (instance.getWfInstanceId() != null) {
-                            // 与首次派发（JobNodeHandler）保持一致，洗去时间表达式类型，否则固定频率的任务会被当作秒级任务执行，工作流永远无法结束
-                            jobInfo = new JobInfoDO();
-                            BeanUtils.copyProperties(jobInfoOpt.get(), jobInfo);
-                            jobInfo.setTimeExpressionType(TimeExpressionType.WORKFLOW.getV());
-                        }
+                        // 工作流节点需要与首次派发（JobNodeHandler）保持一致
+                        JobInfoDO jobInfo = instance.getWfInstanceId() == null ? jobInfoOpt.get() : JobConverter.convert2WorkflowJob(jobInfoOpt.get());
                         // 处理等待派发的任务没有必要再重置一次状态，减少 io 次数
                         dispatchService.dispatch(jobInfo, instance.getInstanceId(), Optional.of(instance), Optional.of(overloadFlag));
                     } else {
