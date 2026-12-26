@@ -4,6 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -29,6 +30,7 @@ import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.repository.*;
 import tech.powerjob.server.remote.server.election.AppOwnershipService;
+import tech.powerjob.server.remote.server.self.ServerHeartbeatEvent;
 import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -198,13 +200,7 @@ class ServerFailoverTest {
         } else {
             serverA.takeOver(JUST_NOW);
         }
-        serverA.checkSilentInstances();
-        assertStatus(status);
-
-        serverA.readySince(LONG_AGO);
-        serverA.takeOver(LONG_AGO);
-        serverA.checkSilentInstances();
-        assertStatus(timedOut);
+        assertNotTimedOutUntilStable(status, timedOut);
     }
 
     @Test
@@ -225,6 +221,40 @@ class ServerFailoverTest {
         saveInstance(InstanceStatus.RUNNING);
         makeWorkflowNode();
         serverA.readySince(JUST_NOW);
+
+        serverA.checkSilentInstances();
+
+        assertStatus(InstanceStatus.RUNNING);
+    }
+
+    @ParameterizedTest(name = "recovered={0}: {1} -> {2}")
+    @CsvSource({
+            "false, WAITING_WORKER_RECEIVE, WAITING_DISPATCH", "true, WAITING_WORKER_RECEIVE, WAITING_DISPATCH",
+            "false, RUNNING, FAILED", "true, RUNNING, FAILED"
+    })
+    void instanceIsNotTimedOutAfterItsReportsMayHaveBeenLost(boolean recovered, InstanceStatus status, InstanceStatus timedOut) {
+        saveInstance(status);
+        serverA.databaseOutage(recovered);
+        assertNotTimedOutUntilStable(status, timedOut);
+    }
+
+    private void assertNotTimedOutUntilStable(InstanceStatus status, InstanceStatus timedOut) {
+        serverA.checkSilentInstances();
+        assertStatus(status);
+
+        serverA.readySince(LONG_AGO);
+        serverA.takeOver(LONG_AGO);
+        serverA.checkSilentInstances();
+        assertStatus(timedOut);
+    }
+
+    @ParameterizedTest(name = "recovered={0}")
+    @ValueSource(booleans = {false, true})
+    void frequentInstanceIsNotTimedOutEitherAfterItsReportsMayHaveBeenLost(boolean recovered) {
+        // Unlike after a failover or a restart, its worker could still find this server and kept it running.
+        makeFrequent();
+        saveInstance(InstanceStatus.RUNNING);
+        serverA.databaseOutage(recovered);
 
         serverA.checkSilentInstances();
 
@@ -342,7 +372,16 @@ class ServerFailoverTest {
         }
 
         private void readySince(long millisAgo) {
+            ownership.onApplicationReady();
             ReflectionTestUtils.setField(ownership, "readyTime", System.currentTimeMillis() - millisAgo);
+            ReflectionTestUtils.setField(ownership, "recoveredTime", 0L);
+        }
+
+        private void databaseOutage(boolean recovered) {
+            ownership.onHeartbeat(new ServerHeartbeatEvent(System.currentTimeMillis() - LONG_AGO));
+            if (recovered) {
+                ownership.onHeartbeat(new ServerHeartbeatEvent(System.currentTimeMillis()));
+            }
         }
 
         private void takeOver(long millisAgo) {

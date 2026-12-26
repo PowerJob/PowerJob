@@ -47,7 +47,7 @@ class InstanceRunningTimeoutRetryTest {
         protocol.setAddress("fixture-server:10010");
         when(transport.defaultProtocol()).thenReturn(protocol);
         when(apps.listAppIdByCurrentServer(protocol.getAddress())).thenReturn(Collections.singletonList(10L));
-        when(ownership.listStableOwnedAppIds()).thenReturn(Collections.singletonList(10L));
+        when(ownership.listStableOwnedAppIds(anyLong())).thenReturn(Collections.singletonList(10L));
         // Real redispatch code exercises the conditional state transition, not just a mocked call.
         DispatchService dispatch = new DispatchService(transport, null, completion, null, instances, ownership, null);
         checker = new InstanceStatusCheckService(transport, dispatch, completion,

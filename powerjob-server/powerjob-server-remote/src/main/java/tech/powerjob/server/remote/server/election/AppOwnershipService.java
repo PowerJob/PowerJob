@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import tech.powerjob.server.common.module.WorkerInfo;
 import tech.powerjob.server.persistence.remote.model.AppInfoDO;
 import tech.powerjob.server.persistence.remote.repository.AppInfoRepository;
+import tech.powerjob.server.remote.server.self.ServerHeartbeatEvent;
 import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.List;
@@ -20,7 +21,8 @@ import java.util.stream.Collectors;
  * 应用归属权（{@link AppInfoDO#getCurrentServer()}）稳定性判断
  * <p>
  * worker 通过服务发现逐步切换到应用当前归属的 server，并只向该 server 上报心跳和任务状态，因此应用刚切走、刚接管或本机刚启动时，
- * 本机"没有收到 worker 的消息"并不代表 worker 不存在。只有持续归属本机超过一个 worker 心跳超时周期，才能根据"没有收到消息"下终态结论，
+ * 本机"没有收到 worker 的消息"并不代表 worker 不存在。数据库故障或本机停顿（比如 GC）时同理：上报只有写入数据库才会生效，期间的上报都会丢失。
+ * 只有持续归属本机、且持续能够记录上报超过一个 worker 心跳超时周期，才能根据"没有收到消息"下终态结论，
  * 否则应保持实例现状，等待归属 server 的 InstanceStatusCheckService 恢复。
  *
  * @author Echo009
@@ -30,6 +32,11 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class AppOwnershipService {
+
+    /**
+     * 本机心跳（写入数据库）的最大间隔。worker 默认最长每 15s 上报一次任务状态，若超过 30s 无法记录上报，正常运行的实例就可能超过 60s 没有刷新
+     */
+    private static final long MAX_HEARTBEAT_INTERVAL_MS = 30000;
 
     private final TransportService transportService;
 
@@ -45,9 +52,41 @@ public class AppOwnershipService {
      */
     private volatile long readyTime = Long.MAX_VALUE;
 
+    /**
+     * 本机心跳最近一次写入数据库的时间
+     */
+    private long lastHeartbeatTime = Long.MAX_VALUE;
+
+    /**
+     * 本机心跳最近一次从中断中恢复的时间，0 代表没有中断过
+     */
+    private long recoveredTime;
+
     @EventListener(ApplicationReadyEvent.class)
-    public void onApplicationReady() {
+    public synchronized void onApplicationReady() {
         readyTime = System.currentTimeMillis();
+        lastHeartbeatTime = readyTime;
+    }
+
+    @EventListener
+    public synchronized void onHeartbeat(ServerHeartbeatEvent event) {
+        long interval = event.getTime() - lastHeartbeatTime;
+        if (interval > MAX_HEARTBEAT_INTERVAL_MS) {
+            log.warn("[AppOwnershipService] this server couldn't write to database for {} ms, reports of workers may have been lost, wait for them to report again", interval);
+            recoveredTime = event.getTime();
+        }
+        lastHeartbeatTime = event.getTime();
+    }
+
+    /**
+     * 截至指定时间的最近一个 worker 心跳超时周期内，本机是否可能因为数据库故障或停顿而丢失 worker 的上报
+     *
+     * @param time 得出"没有收到消息"这一结论的时间
+     * @return true -> 不能根据"没有收到消息"下终态结论，与应用归属无关
+     */
+    public synchronized boolean mayHaveLostReports(long time) {
+        // 故障恢复后，检查线程可能先于心跳线程执行，因此还需要判断心跳当前是否处于中断状态
+        return System.currentTimeMillis() - lastHeartbeatTime > MAX_HEARTBEAT_INTERVAL_MS || recoveredTime >= time - WorkerInfo.WORKER_TIMEOUT_MS;
     }
 
     /**
@@ -78,20 +117,20 @@ public class AppOwnershipService {
     }
 
     /**
-     * 查询归属于本机，且归属权已经稳定的应用
+     * 查询归属于本机，且截至指定时间归属权已经稳定的应用
      *
+     * @param time 得出"没有收到消息"这一结论的时间
      * @return 应用 ID 列表
      */
-    public List<Long> listStableOwnedAppIds() {
-        long now = System.currentTimeMillis();
+    public List<Long> listStableOwnedAppIds(long time) {
         return appInfoRepository.listAppIdByCurrentServer(localAddress()).stream()
-                .filter(appId -> isStable(appId, now))
+                .filter(appId -> isStable(appId, time))
                 .collect(Collectors.toList());
     }
 
     private boolean isStable(Long appId, long time) {
         long ownedSince = Math.max(readyTime, appId2TakeoverTime.getOrDefault(appId, 0L));
-        return ownedSince < time - WorkerInfo.WORKER_TIMEOUT_MS;
+        return ownedSince < time - WorkerInfo.WORKER_TIMEOUT_MS && !mayHaveLostReports(time);
     }
 
     private String localAddress() {
