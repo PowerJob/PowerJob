@@ -42,6 +42,7 @@ public class CoreScheduleTaskManager implements InitializingBean, DisposableBean
         coreThreadContainer.add(new Thread(new LoopRunnable("CheckWaitingDispatchInstance", InstanceStatusCheckService.CHECK_INTERVAL, instanceStatusCheckService::checkWaitingDispatchInstance), "Thread-CheckWaitingDispatchInstance"));
         coreThreadContainer.add(new Thread(new LoopRunnable("CheckWaitingWorkerReceiveInstance", InstanceStatusCheckService.CHECK_INTERVAL, instanceStatusCheckService::checkWaitingWorkerReceiveInstance), "Thread-CheckWaitingWorkerReceiveInstance"));
         coreThreadContainer.add(new Thread(new LoopRunnable("CheckWorkflowInstance", InstanceStatusCheckService.CHECK_INTERVAL, instanceStatusCheckService::checkWorkflowInstance), "Thread-CheckWorkflowInstance"));
+        coreThreadContainer.add(new Thread(new LoopRunnable("CheckRunningWorkflowInstance", InstanceStatusCheckService.RUNNING_WORKFLOW_CHECK_INTERVAL, instanceStatusCheckService::checkRunningWorkflowInstance), "Thread-CheckRunningWorkflowInstance"));
 
         coreThreadContainer.forEach(Thread::start);
     }

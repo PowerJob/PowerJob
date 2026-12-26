@@ -47,8 +47,13 @@ public class InstanceStatusCheckService {
     private static final long RECEIVE_TIMEOUT_MS = 60000;
     private static final long RUNNING_TIMEOUT_MS = 60000;
     private static final long WORKFLOW_WAITING_TIMEOUT_MS = 60000;
+    private static final long WORKFLOW_SYNC_TIMEOUT_MS = 60000;
 
     public static final long CHECK_INTERVAL = 10000;
+    /**
+     * 需要解析所有长时间运行的工作流实例的 DAG，且仅用于兜底，因此降低检查频率
+     */
+    public static final long RUNNING_WORKFLOW_CHECK_INTERVAL = 60000;
 
     private final TransportService transportService;
 
@@ -84,6 +89,29 @@ public class InstanceStatusCheckService {
             log.error("[InstanceStatusChecker] WorkflowInstance status check failed.", e);
         }
         log.info("[InstanceStatusChecker] WorkflowInstance status check using {}.", stopwatch.stop());
+    }
+
+    /**
+     * 检查运行中的工作流实例
+     * 任务实例（子工作流实例）和工作流实例先后更新，若期间 server 宕机或数据库暂时不可用，工作流实例不会得知节点已经结束，只能在此处同步
+     */
+    public void checkRunningWorkflowInstance() {
+        Stopwatch stopwatch = Stopwatch.createStarted();
+        // 查询 DB 获取该 Server 需要负责的 AppGroup
+        List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
+        if (CollectionUtils.isEmpty(allAppIds)) {
+            log.info("[InstanceStatusChecker] current server has no app's job to check");
+            return;
+        }
+        try {
+            Date threshold = new Date(System.currentTimeMillis() - WORKFLOW_SYNC_TIMEOUT_MS);
+            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(partAppIds -> workflowInstanceInfoRepository
+                    .selectWfInstanceIdByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, WorkflowInstanceStatus.RUNNING.getV(), threshold)
+                    .forEach(wfInstanceId -> syncFinishedNodes(wfInstanceId, threshold)));
+        } catch (Exception e) {
+            log.error("[InstanceStatusChecker] RunningWorkflowInstance status check failed.", e);
+        }
+        log.info("[InstanceStatusChecker] RunningWorkflowInstance status check using {}.", stopwatch.stop());
     }
 
     /**
@@ -278,7 +306,7 @@ public class InstanceStatusCheckService {
 
     /**
      * 定期检查工作流实例状态
-     * 此处仅检查并重试长时间处于 WAITING 状态的工作流实例，工作流的其他可靠性由 Instance 支撑，即子任务失败会反馈会 WorkflowInstance
+     * 此处仅检查并重试长时间处于 WAITING 状态的工作流实例，RUNNING 状态由 {@link #checkRunningWorkflowInstance()} 检查
      *
      * @param allAppIds 本系统所承担的所有 appIds
      */
@@ -302,6 +330,15 @@ public class InstanceStatusCheckService {
                 });
             }
         });
+    }
+
+    private void syncFinishedNodes(Long wfInstanceId, Date threshold) {
+        try {
+            workflowInstanceManager.syncFinishedNodes(wfInstanceId, threshold);
+        } catch (Exception e) {
+            // 单个工作流实例失败不影响其他实例，等待下一轮检查
+            log.error("[InstanceStatusChecker] sync finished nodes of wfInstance({}) failed.", wfInstanceId, e);
+        }
     }
 
     /**
