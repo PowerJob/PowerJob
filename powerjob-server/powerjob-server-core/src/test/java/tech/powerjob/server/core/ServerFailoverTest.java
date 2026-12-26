@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -47,7 +48,7 @@ import static org.mockito.Mockito.*;
  * Two servers share one database, but each of them only knows the workers which reported to itself.
  *
  * @author Echo009
- * @since 2026-12-26
+ * @since 2026/12/26
  */
 @DataJpaTest(showSql = false)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -60,8 +61,9 @@ class ServerFailoverTest {
     static class JpaTestConfig {
     }
 
-    private static final long INSTANCE_ID = 40L;
+    private static final long INSTANCE_ID = 4000L;
     private static final long LONG_AGO = Duration.ofMinutes(10).toMillis();
+    private static final long JUST_NOW = Duration.ofSeconds(1).toMillis();
 
     @Autowired
     private AppInfoRepository apps;
@@ -86,7 +88,7 @@ class ServerFailoverTest {
         app = new AppInfoDO();
         app.setAppName("app");
         app = apps.saveAndFlush(app);
-        serverA.owns(LONG_AGO);
+        serverA.takeOver(LONG_AGO);
         job = new JobInfoDO();
         job.setAppId(app.getId());
         job.setStatus(SwitchableStatus.ENABLE.getV());
@@ -104,7 +106,7 @@ class ServerFailoverTest {
     @Test
     void instanceFiredOnFormerOwnerIsLeftToCurrentOwner() {
         saveInstance(InstanceStatus.WAITING_DISPATCH);
-        serverB.owns(LONG_AGO);
+        serverB.takeOver(LONG_AGO);
         serverB.workers.add(worker());
 
         // The timer created before the failover still fires on server A, which has lost all its workers.
@@ -118,13 +120,13 @@ class ServerFailoverTest {
 
     @Test
     void newOwnerWaitsForWorkersToReportBeforeGivingUp() {
-        serverA.owns(1000);
+        serverA.takeOver(JUST_NOW);
         assertInstanceWaitsForWorkers();
     }
 
     @Test
     void restartedServerWaitsForWorkersToReportBeforeGivingUp() {
-        serverA.readySince(1000);
+        serverA.readySince(JUST_NOW);
         assertInstanceWaitsForWorkers();
     }
 
@@ -142,7 +144,7 @@ class ServerFailoverTest {
     @Test
     void failoverDuringDispatchIsNotMistakenForMissingWorkers() {
         saveInstance(InstanceStatus.WAITING_DISPATCH);
-        serverA.onWorkerLookup = () -> serverB.owns(0);
+        serverA.onWorkerLookup = () -> serverB.takeOver(JUST_NOW);
 
         serverA.dispatch();
 
@@ -192,27 +194,68 @@ class ServerFailoverTest {
     void silentInstanceIsNotTimedOutUntilOwnershipIsStable(boolean restarted, InstanceStatus status, InstanceStatus timedOut) {
         saveInstance(status);
         if (restarted) {
-            serverA.readySince(1000);
+            serverA.readySince(JUST_NOW);
         } else {
-            serverA.owns(1000);
+            serverA.takeOver(JUST_NOW);
         }
         serverA.checkSilentInstances();
         assertStatus(status);
 
         serverA.readySince(LONG_AGO);
-        serverA.owns(LONG_AGO);
+        serverA.takeOver(LONG_AGO);
         serverA.checkSilentInstances();
         assertStatus(timedOut);
     }
 
     @Test
-    void recoveredWorkflowNodeIsNotDispatchedAsFrequentJob() {
-        job.setTimeExpressionType(TimeExpressionType.FIXED_RATE.getV());
-        job = jobs.saveAndFlush(job);
+    void silentFrequentInstanceIsFailedAtOnceToBeRescheduled() {
+        // Workers stop their frequent tasks when they can't find any server, so there is nothing left to wait for.
+        makeFrequent();
+        saveInstance(InstanceStatus.RUNNING);
+        serverA.readySince(JUST_NOW);
+
+        serverA.checkSilentInstances();
+
+        assertStatus(InstanceStatus.FAILED);
+    }
+
+    @Test
+    void silentWorkflowNodeOfFrequentJobStillWaitsForStableOwnership() {
+        makeFrequent();
+        saveInstance(InstanceStatus.RUNNING);
+        makeWorkflowNode();
+        serverA.readySince(JUST_NOW);
+
+        serverA.checkSilentInstances();
+
+        assertStatus(InstanceStatus.RUNNING);
+    }
+
+    @Test
+    void undispatchableInstanceDoesNotHoldBackOtherInstances() {
+        JobInfoDO orphan = new JobInfoDO();
+        BeanUtils.copyProperties(job, orphan);
+        orphan.setId(null);
+        orphan = jobs.saveAndFlush(orphan);
+        for (long id = 1; id <= 200; id++) {
+            saveInstance(id, orphan.getId(), InstanceStatus.WAITING_DISPATCH);
+        }
         saveInstance(InstanceStatus.WAITING_DISPATCH);
-        InstanceInfoDO node = instances.findByInstanceId(INSTANCE_ID);
-        node.setWfInstanceId(50L);
-        instances.saveAndFlush(node);
+        serverA.takeOver(JUST_NOW);
+        serverA.workers.add(worker());
+        serverA.jobWithoutWorker = orphan.getId();
+
+        serverA.recoverWaitingDispatch();
+
+        assertStatus(InstanceStatus.WAITING_WORKER_RECEIVE);
+        assertEquals(InstanceStatus.WAITING_DISPATCH.getV(), instances.findByInstanceId(1L).getStatus());
+    }
+
+    @Test
+    void recoveredWorkflowNodeIsNotDispatchedAsFrequentJob() {
+        makeFrequent();
+        saveInstance(InstanceStatus.WAITING_DISPATCH);
+        makeWorkflowNode();
         serverA.workers.add(worker());
 
         serverA.recoverWaitingDispatch();
@@ -222,12 +265,27 @@ class ServerFailoverTest {
         assertEquals(TimeExpressionType.WORKFLOW.name(), request.getValue().getTimeExpressionType());
     }
 
+    private void makeFrequent() {
+        job.setTimeExpressionType(TimeExpressionType.FIXED_RATE.getV());
+        job = jobs.saveAndFlush(job);
+    }
+
+    private void makeWorkflowNode() {
+        InstanceInfoDO node = instances.findByInstanceId(INSTANCE_ID);
+        node.setWfInstanceId(50L);
+        instances.saveAndFlush(node);
+    }
+
     private void saveInstance(InstanceStatus status) {
+        saveInstance(INSTANCE_ID, job.getId(), status);
+    }
+
+    private void saveInstance(long instanceId, long jobId, InstanceStatus status) {
         Date longAgo = new Date(System.currentTimeMillis() - LONG_AGO);
         InstanceInfoDO instance = new InstanceInfoDO();
         instance.setAppId(app.getId());
-        instance.setJobId(job.getId());
-        instance.setInstanceId(INSTANCE_ID);
+        instance.setJobId(jobId);
+        instance.setInstanceId(instanceId);
         instance.setStatus(status.getV());
         instance.setRunningTimes(status == InstanceStatus.RUNNING ? 1L : 0L);
         instance.setExpectedTriggerTime(longAgo.getTime());
@@ -253,6 +311,7 @@ class ServerFailoverTest {
         private final List<WorkerInfo> workers = new ArrayList<>();
         private Runnable onWorkerLookup = () -> {
         };
+        private Long jobWithoutWorker;
         private final TransportService transport = mock(TransportService.class);
         private AppOwnershipService ownership;
         private DispatchService dispatcher;
@@ -268,7 +327,8 @@ class ServerFailoverTest {
             when(transport.defaultProtocol()).thenReturn(protocol);
             WorkerClusterQueryService cluster = mock(WorkerClusterQueryService.class);
             when(cluster.geAvailableWorkers(any())).thenAnswer(call -> {
-                List<WorkerInfo> reported = new ArrayList<>(workers);
+                boolean noSuitableWorker = call.<JobInfoDO>getArgument(0).getId().equals(jobWithoutWorker);
+                List<WorkerInfo> reported = noSuitableWorker ? new ArrayList<>() : new ArrayList<>(workers);
                 onWorkerLookup.run();
                 return reported;
             });
@@ -285,8 +345,8 @@ class ServerFailoverTest {
             ReflectionTestUtils.setField(ownership, "readyTime", System.currentTimeMillis() - millisAgo);
         }
 
-        private void owns(long sinceMillisAgo) {
-            ownership.onTakeover(app.getId(), System.currentTimeMillis() - sinceMillisAgo);
+        private void takeOver(long millisAgo) {
+            ownership.onTakeover(app.getId(), System.currentTimeMillis() - millisAgo);
             app.setCurrentServer(address);
             app = apps.saveAndFlush(app);
         }
@@ -296,8 +356,10 @@ class ServerFailoverTest {
         }
 
         private void checkSilentInstances() {
-            checker.checkWaitingWorkerReceiveInstance();
-            checker.checkRunningInstance();
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                checker.checkWaitingWorkerReceiveInstance();
+                checker.checkRunningInstance();
+            }, "timeout check must not spin");
         }
 
         private void recoverWaitingDispatch() {

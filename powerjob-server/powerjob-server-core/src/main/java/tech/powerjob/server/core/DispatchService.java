@@ -98,7 +98,7 @@ public class DispatchService {
      * @param jobInfo              任务的元信息
      * @param instanceId           任务实例ID
      * @param instanceInfoOptional 任务实例信息，可选
-     * @param overloadOptional     应用暂时无法派发的标识（worker 全部超载，或本机尚不能确认 worker 状态），可选
+     * @param overloadOptional     超载信息，可选
      */
     @UseCacheLock(type = "processJobInstance", key = "#jobInfo.getMaxInstanceNum() > 0 || T(tech.powerjob.common.enums.TimeExpressionType).FREQUENT_TYPES.contains(#jobInfo.getTimeExpressionType()) ? #jobInfo.getId() : #instanceId", concurrencyLevel = 1024)
     public void dispatch(JobInfoDO jobInfo, Long instanceId, Optional<InstanceInfoDO> instanceInfoOptional, Optional<Holder<Boolean>> overloadOptional) {
@@ -156,8 +156,7 @@ public class DispatchService {
             // 仅在此处校验归属权：旧 server 只要还有可用的 worker，派发就依旧有效（worker 会向新的 server 上报），但不能断定没有可用 worker
             // 必须在读取 worker 列表之后校验，否则校验通过后才发生的切换仍会被误判
             if (!appOwnershipService.isStableOwner(jobInfo.getAppId(), current)) {
-                // 与超载的处理一致，保持等待派发状态，由归属 server 恢复
-                overloadOptional.ifPresent(booleanHolder -> booleanHolder.set(true));
+                // 保持等待派发状态，由归属 server 恢复
                 log.warn("[Dispatcher-{}|{}] cancel to dispatch job due to no worker has reported to this server, which is not the stable owner of app({}), keep the instance waiting for dispatch", jobId, instanceId, jobInfo.getAppId());
                 return;
             }

@@ -46,6 +46,7 @@ class InstanceRunningTimeoutRetryTest {
         ProtocolInfo protocol = new ProtocolInfo();
         protocol.setAddress("fixture-server:10010");
         when(transport.defaultProtocol()).thenReturn(protocol);
+        when(apps.listAppIdByCurrentServer(protocol.getAddress())).thenReturn(Collections.singletonList(10L));
         when(ownership.listStableOwnedAppIds()).thenReturn(Collections.singletonList(10L));
         // Real redispatch code exercises the conditional state transition, not just a mocked call.
         DispatchService dispatch = new DispatchService(transport, null, completion, null, instances, ownership, null);
@@ -72,7 +73,7 @@ class InstanceRunningTimeoutRetryTest {
     }
 
     private void reportTimedOutInstance() {
-        BriefInstanceInfo row = new BriefInstanceInfo(10L, 20L, 30L, 40L, instance.getRunningTimes());
+        BriefInstanceInfo row = new BriefInstanceInfo(10L, 20L, 30L, 40L, instance.getRunningTimes(), instance.getWfInstanceId());
         when(instances.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(anyList(),
                 eq(InstanceStatus.RUNNING.getV()), any(Date.class), any()))
                 .thenReturn(Collections.singletonList(row), Collections.emptyList());
@@ -116,6 +117,14 @@ class InstanceRunningTimeoutRetryTest {
         job.setTimeExpressionType(type.getV()); job.setInstanceRetryNum(2);
         reportTimedOutInstance();
         assertTimedOutFailure();
+    }
+
+    @Test
+    void workflowNodesOfFrequentJobsHonorTheRetryBudget() {
+        job.setTimeExpressionType(TimeExpressionType.FIXED_RATE.getV()); job.setInstanceRetryNum(1);
+        instance.setWfInstanceId(50L);
+        reportTimedOutInstance();
+        assertEquals(InstanceStatus.WAITING_DISPATCH.getV(), instance.getStatus());
     }
 
     @Test
