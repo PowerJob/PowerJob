@@ -27,6 +27,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -58,6 +60,29 @@ class ServerElectionServiceTest {
     }
 
     @Test
+    void ownerPausedLongerThanOnePingKeepsItsApp() {
+        // The first ping is never answered, like a server in the middle of a long GC pause.
+        whenPinged().thenReturn(new CompletableFuture<>(), alive("HTTP"));
+        assertEquals(OWNER, elect());
+        assertEquals(OWNER, app.getCurrentServer());
+    }
+
+    @Test
+    void ownerIsReplacedAfterConsecutivePingFailures() {
+        whenPinged().thenAnswer(call -> refused());
+        assertEquals(LOCAL, elect());
+        assertEquals(LOCAL, app.getCurrentServer());
+        verify(transport, times(2)).ask(any(), any(), any(), any());
+    }
+
+    @Test
+    void ownerWithoutRequiredProtocolIsReplacedWithoutRetry() {
+        whenPinged().thenReturn(alive("AKKA"));
+        assertEquals(LOCAL, elect());
+        verify(transport, times(1)).ask(any(), any(), any(), any());
+    }
+
+    @Test
     void ownershipIsNotStableOnceTakeoverBecomesVisible() {
         ReflectionTestUtils.setField(ownership, "readyTime", 0L);
         whenPinged().thenAnswer(call -> refused());
@@ -79,6 +104,10 @@ class ServerElectionServiceTest {
 
     private String elect() {
         return election.elect(new ServerDiscoveryRequest().setAppId(1L).setProtocol("HTTP").setCurrentServer(OWNER));
+    }
+
+    private static CompletableFuture<AskResponse> alive(String protocol) {
+        return CompletableFuture.completedFuture(AskResponse.succeed(Collections.singletonMap(protocol, protocol(OWNER))));
     }
 
     private static CompletableFuture<AskResponse> refused() {
