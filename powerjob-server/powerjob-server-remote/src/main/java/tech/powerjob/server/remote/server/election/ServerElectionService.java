@@ -41,16 +41,19 @@ public class ServerElectionService {
 
     private final AppInfoRepository appInfoRepository;
 
+    private final AppOwnershipService appOwnershipService;
+
     private final int accurateSelectServerPercentage;
 
     private static final int RETRY_TIMES = 10;
     private static final long PING_TIMEOUT_MS = 1000;
     private static final String SERVER_ELECT_LOCK = "server_elect_%d";
 
-    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository,@Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage) {
+    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository, AppOwnershipService appOwnershipService, @Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage) {
         this.lockService = lockService;
         this.transportService = transportService;
         this.appInfoRepository = appInfoRepository;
+        this.appOwnershipService = appOwnershipService;
         this.accurateSelectServerPercentage = accurateSelectServerPercentage;
     }
 
@@ -115,6 +118,7 @@ public class ServerElectionService {
                     appInfo.setCurrentServer(transportService.defaultProtocol().getAddress());
                     appInfo.setGmtModified(new Date());
 
+                    appOwnershipService.onTakeover(appId, System.currentTimeMillis());
                     appInfoRepository.saveAndFlush(appInfo);
                     log.info("[ServerElection] this server({}) become the new server for app(appId={}).", appInfo.getCurrentServer(), appId);
                     return targetProtocolInfo.getExternalAddress();

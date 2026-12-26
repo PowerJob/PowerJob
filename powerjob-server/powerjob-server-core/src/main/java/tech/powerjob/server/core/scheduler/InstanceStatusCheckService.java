@@ -22,6 +22,7 @@ import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo;
 import tech.powerjob.server.persistence.remote.repository.*;
+import tech.powerjob.server.remote.server.election.AppOwnershipService;
 import tech.powerjob.server.remote.transporter.TransportService;
 
 import java.util.*;
@@ -55,6 +56,8 @@ public class InstanceStatusCheckService {
     private final InstanceManager instanceManager;
 
     private final WorkflowInstanceManager workflowInstanceManager;
+
+    private final AppOwnershipService appOwnershipService;
 
     private final AppInfoRepository appInfoRepository;
 
@@ -109,10 +112,10 @@ public class InstanceStatusCheckService {
      */
     public void checkWaitingWorkerReceiveInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
-        // 查询 DB 获取该 Server 需要负责的 AppGroup
-        List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
+        // 根据超时未上报判断失联，因此只检查归属权已经稳定的 AppGroup，避免将切换（重启）期间的上报中断误判为超时
+        List<Long> allAppIds = appOwnershipService.listStableOwnedAppIds();
         if (CollectionUtils.isEmpty(allAppIds)) {
-            log.info("[InstanceStatusChecker] current server has no app's job to check");
+            log.info("[InstanceStatusChecker] current server has no stable owned app's job to check");
             return;
         }
         try {
@@ -130,10 +133,10 @@ public class InstanceStatusCheckService {
      */
     public void checkRunningInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
-        // 查询 DB 获取该 Server 需要负责的 AppGroup
-        List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
+        // 根据超时未上报判断失联，因此只检查归属权已经稳定的 AppGroup，避免将切换（重启）期间的上报中断误判为超时
+        List<Long> allAppIds = appOwnershipService.listStableOwnedAppIds();
         if (CollectionUtils.isEmpty(allAppIds)) {
-            log.info("[InstanceStatusChecker] current server has no app's job to check");
+            log.info("[InstanceStatusChecker] current server has no stable owned app's job to check");
             return;
         }
         try {
@@ -190,7 +193,7 @@ public class InstanceStatusCheckService {
             }
             log.info("[InstanceStatusChecker] process {} task,use {} ms", waitingDispatchInstances.size(), System.currentTimeMillis() - startTime);
             if (!overloadAppIdList.isEmpty()) {
-                log.warn("[InstanceStatusChecker] app[{}] is overload, so skip check waiting dispatch instance", overloadAppIdList);
+                log.warn("[InstanceStatusChecker] app[{}] is overload or not ready to dispatch, so skip check waiting dispatch instance", overloadAppIdList);
                 partAppIds.removeAll(overloadAppIdList);
             }
             if (partAppIds.isEmpty()) {

@@ -23,6 +23,7 @@ import tech.powerjob.server.core.lock.UseCacheLock;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
+import tech.powerjob.server.remote.server.election.AppOwnershipService;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.transporter.impl.ServerURLFactory;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -58,6 +59,8 @@ public class DispatchService {
     private final InstanceMetadataService instanceMetadataService;
 
     private final InstanceInfoRepository instanceInfoRepository;
+
+    private final AppOwnershipService appOwnershipService;
 
     private final TaskTrackerSelectorService taskTrackerSelectorService;
 
@@ -95,7 +98,7 @@ public class DispatchService {
      * @param jobInfo              任务的元信息
      * @param instanceId           任务实例ID
      * @param instanceInfoOptional 任务实例信息，可选
-     * @param overloadOptional     超载信息，可选
+     * @param overloadOptional     应用暂时无法派发的标识（worker 全部超载，或本机尚不能确认 worker 状态），可选
      */
     @UseCacheLock(type = "processJobInstance", key = "#jobInfo.getMaxInstanceNum() > 0 || T(tech.powerjob.common.enums.TimeExpressionType).FREQUENT_TYPES.contains(#jobInfo.getTimeExpressionType()) ? #jobInfo.getId() : #instanceId", concurrencyLevel = 1024)
     public void dispatch(JobInfoDO jobInfo, Long instanceId, Optional<InstanceInfoDO> instanceInfoOptional, Optional<Holder<Boolean>> overloadOptional) {
@@ -141,8 +144,7 @@ public class DispatchService {
             if (runningInstanceCount >= maxInstanceNum) {
                 String result = String.format(SystemInstanceResult.TOO_MANY_INSTANCES, runningInstanceCount, maxInstanceNum);
                 log.warn("[Dispatcher-{}|{}] cancel dispatch job due to too much instance is running ({} > {}).", jobId, instanceId, runningInstanceCount, maxInstanceNum);
-                instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, result, now);
-                instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, result);
+                failDispatch(instanceInfo, result, current);
                 return;
             }
         }
@@ -151,10 +153,16 @@ public class DispatchService {
         List<WorkerInfo> suitableWorkers = workerClusterQueryService.geAvailableWorkers(jobInfo);
 
         if (CollectionUtils.isEmpty(suitableWorkers)) {
+            // 仅在此处校验归属权：旧 server 只要还有可用的 worker，派发就依旧有效（worker 会向新的 server 上报），但不能断定没有可用 worker
+            // 必须在读取 worker 列表之后校验，否则校验通过后才发生的切换仍会被误判
+            if (!appOwnershipService.isStableOwner(jobInfo.getAppId(), current)) {
+                // 与超载的处理一致，保持等待派发状态，由归属 server 恢复
+                overloadOptional.ifPresent(booleanHolder -> booleanHolder.set(true));
+                log.warn("[Dispatcher-{}|{}] cancel to dispatch job due to no worker has reported to this server, which is not the stable owner of app({}), keep the instance waiting for dispatch", jobId, instanceId, jobInfo.getAppId());
+                return;
+            }
             log.warn("[Dispatcher-{}|{}] cancel dispatch job due to no worker available", jobId, instanceId);
-            instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, SystemInstanceResult.NO_WORKER_AVAILABLE, now);
-
-            instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, SystemInstanceResult.NO_WORKER_AVAILABLE);
+            failDispatch(instanceInfo, SystemInstanceResult.NO_WORKER_AVAILABLE, current);
             return;
         }
         // 判断是否超载，在所有可用 worker 超载的情况下直接跳过当前任务
@@ -181,6 +189,19 @@ public class DispatchService {
         instanceInfoRepository.update4TriggerSucceed(instanceId, WAITING_WORKER_RECEIVE.getV(), current, taskTrackerAddress, now, instanceInfo.getStatus());
         // 装载缓存
         instanceMetadataService.loadJobInfo(instanceId, jobInfo);
+    }
+
+    /**
+     * 派发失败，仅当实例仍处于等待派发状态时生效，避免覆盖派发期间的状态变更（比如用户取消、停止，或已由其他 server 派发）
+     */
+    private void failDispatch(InstanceInfoDO instanceInfo, String result, long current) {
+        Long instanceId = instanceInfo.getInstanceId();
+        int updated = instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, result, new Date(current), instanceInfo.getStatus());
+        if (updated == 0) {
+            log.warn("[Dispatcher-{}|{}] instance status has been changed during dispatch, ignore the failure: {}", instanceInfo.getJobId(), instanceId, result);
+            return;
+        }
+        instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, result);
     }
 
     private List<WorkerInfo> filterOverloadWorker(List<WorkerInfo> suitableWorkers) {
