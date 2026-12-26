@@ -33,7 +33,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * @author Echo009
- * @since 2026-12-26
+ * @since 2026/12/26
  */
 class ServerElectionServiceTest {
 
@@ -96,6 +96,17 @@ class ServerElectionServiceTest {
 
         assertFalse(stableWhenVisible.get());
         assertTrue(ownership.isStableOwner(1L, System.currentTimeMillis() + Duration.ofMinutes(2).toMillis()));
+    }
+
+    @Test
+    void ownershipStaysStableWhenServerFailsToPingItself() {
+        ReflectionTestUtils.setField(ownership, "readyTime", 0L);
+        app.setCurrentServer(LOCAL);
+        whenPinged().thenAnswer(call -> refused());
+
+        assertEquals(LOCAL, elect());
+
+        assertTrue(ownership.isStableOwner(1L, System.currentTimeMillis()));
     }
 
     private OngoingStubbing<CompletionStage<AskResponse>> whenPinged() {

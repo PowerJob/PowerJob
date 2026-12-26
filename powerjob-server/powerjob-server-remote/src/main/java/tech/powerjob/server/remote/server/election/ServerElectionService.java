@@ -120,10 +120,14 @@ public class ServerElectionService {
                 final ProtocolInfo targetProtocolInfo = transportService.allProtocols().get(protocol);
                 if (targetProtocolInfo != null) {
                     // 注意，写入 AppInfoDO#currentServer 的永远是 default 的绑定地址，仅在返回的时候特殊处理为协议地址
-                    appInfo.setCurrentServer(transportService.defaultProtocol().getAddress());
+                    String localAddress = transportService.defaultProtocol().getAddress();
+                    // 本机 PING 自己失败时会重新接管本就归属于自己的应用，归属权没有变化，不能重新计时
+                    if (!localAddress.equals(appInfo.getCurrentServer())) {
+                        appOwnershipService.onTakeover(appId, System.currentTimeMillis());
+                    }
+                    appInfo.setCurrentServer(localAddress);
                     appInfo.setGmtModified(new Date());
 
-                    appOwnershipService.onTakeover(appId, System.currentTimeMillis());
                     appInfoRepository.saveAndFlush(appInfo);
                     log.info("[ServerElection] this server({}) become the new server for app(appId={}).", appInfo.getCurrentServer(), appId);
                     return targetProtocolInfo.getExternalAddress();
@@ -180,7 +184,7 @@ public class ServerElectionService {
                 log.warn("[ServerElection] ping server[{}] failed with unknown case, attempt: {}/{}", serverAddress, i, PING_ATTEMPTS, e);
             }
         }
-        log.warn("[ServerElection] server[{}] is unavailable, a new server will be elected", serverAddress);
+        log.warn("[ServerElection] server[{}] can't serve protocol[{}], try to elect a new server", serverAddress, protocol);
         downServerCache.add(serverAddress);
         return null;
     }

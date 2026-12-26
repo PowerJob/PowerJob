@@ -2,6 +2,7 @@ package tech.powerjob.server.remote.server.election;
 
 import com.google.common.collect.Maps;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -18,13 +19,14 @@ import java.util.stream.Collectors;
 /**
  * 应用归属权（{@link AppInfoDO#getCurrentServer()}）稳定性判断
  * <p>
- * worker 只向应用当前归属的 server 上报心跳和任务状态，因此应用刚切走、刚接管或本机刚启动时，
+ * worker 通过服务发现逐步切换到应用当前归属的 server，并只向该 server 上报心跳和任务状态，因此应用刚切走、刚接管或本机刚启动时，
  * 本机"没有收到 worker 的消息"并不代表 worker 不存在。只有持续归属本机超过一个 worker 心跳超时周期，才能根据"没有收到消息"下终态结论，
  * 否则应保持实例现状，等待归属 server 的 InstanceStatusCheckService 恢复。
  *
  * @author Echo009
- * @since 2026-12-26
+ * @since 2026/12/26
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AppOwnershipService {
@@ -34,12 +36,12 @@ public class AppOwnershipService {
     private final AppInfoRepository appInfoRepository;
 
     /**
-     * 本机接管应用的时间，appId -> 时间戳。只有本机能将应用归属到本机，因此无需持久化
+     * 本机接管应用的时间，appId -> 时间戳。应用只会由本机接管到本机，因此记录在内存中即可，重启后以 readyTime 为准
      */
     private final Map<Long, Long> appId2TakeoverTime = Maps.newConcurrentMap();
 
     /**
-     * 本机就绪时间，就绪之前 worker 无法连接到本机
+     * 本机就绪时间，此时服务发现和通讯端口均已可用，worker 能够连接到本机
      */
     private volatile long readyTime = Long.MAX_VALUE;
 
@@ -68,7 +70,11 @@ public class AppOwnershipService {
         if (StringUtils.isEmpty(currentServer)) {
             return true;
         }
-        return localAddress().equals(currentServer) && isStable(appId, time);
+        if (!localAddress().equals(currentServer)) {
+            log.info("[AppOwnershipService] app({}) is owned by another server[{}] now", appId, currentServer);
+            return false;
+        }
+        return isStable(appId, time);
     }
 
     /**
