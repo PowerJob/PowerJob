@@ -4,6 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -15,6 +16,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enums.*;
+import tech.powerjob.common.request.ServerScheduleJobReq;
 import tech.powerjob.server.common.module.WorkerInfo;
 import tech.powerjob.server.core.instance.InstanceManager;
 import tech.powerjob.server.core.instance.InstanceMetadataService;
@@ -201,6 +203,23 @@ class ServerFailoverTest {
         serverA.owns(LONG_AGO);
         serverA.checkSilentInstances();
         assertStatus(timedOut);
+    }
+
+    @Test
+    void recoveredWorkflowNodeIsNotDispatchedAsFrequentJob() {
+        job.setTimeExpressionType(TimeExpressionType.FIXED_RATE.getV());
+        job = jobs.saveAndFlush(job);
+        saveInstance(InstanceStatus.WAITING_DISPATCH);
+        InstanceInfoDO node = instances.findByInstanceId(INSTANCE_ID);
+        node.setWfInstanceId(50L);
+        instances.saveAndFlush(node);
+        serverA.workers.add(worker());
+
+        serverA.recoverWaitingDispatch();
+
+        ArgumentCaptor<ServerScheduleJobReq> request = ArgumentCaptor.forClass(ServerScheduleJobReq.class);
+        verify(serverA.transport).tell(any(), any(), request.capture());
+        assertEquals(TimeExpressionType.WORKFLOW.name(), request.getValue().getTimeExpressionType());
     }
 
     private void saveInstance(InstanceStatus status) {
