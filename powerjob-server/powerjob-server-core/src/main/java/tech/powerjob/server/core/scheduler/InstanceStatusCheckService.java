@@ -116,7 +116,7 @@ public class InstanceStatusCheckService {
 
     /**
      * 检查等待派发的实例
-     * WAITING_DISPATCH 超时：写入时间轮但未调度前 server down
+     * WAITING_DISPATCH 超时：写入时间轮但未调度前 server down，或派发时修改状态失败
      */
     public void checkWaitingDispatchInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
@@ -137,7 +137,7 @@ public class InstanceStatusCheckService {
 
     /**
      * 检查等待 worker 接收的实例
-     * WAITING_WORKER_RECEIVE 超时：由于网络错误导致 worker 未接受成功
+     * WAITING_WORKER_RECEIVE 超时：由于网络错误导致 worker 未接受成功，或修改状态后、发送请求前 server down
      */
     public void checkWaitingWorkerReceiveInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();

@@ -1,11 +1,9 @@
 package tech.powerjob.server.core.scheduler;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
 import tech.powerjob.common.enums.InstanceStatus;
@@ -18,6 +16,7 @@ import tech.powerjob.server.core.DispatchService;
 import tech.powerjob.server.core.instance.InstanceService;
 import tech.powerjob.server.core.service.JobService;
 import tech.powerjob.server.core.workflow.WorkflowInstanceManager;
+import tech.powerjob.server.core.workflow.WorkflowInstanceUpdater;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.repository.AppInfoRepository;
@@ -28,6 +27,10 @@ import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.worker.WorkerClusterManagerService;
 
 import java.util.*;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 /**
  * 任务调度执行服务（调度 CRON 表达式的任务进行执行）
@@ -65,6 +68,8 @@ public class PowerScheduleService {
     private final JobService jobService;
 
     private final TimingStrategyService timingStrategyService;
+
+    private final WorkflowInstanceUpdater workflowInstanceUpdater;
 
     public static final long SCHEDULE_RATE = 15000;
 
@@ -150,8 +155,7 @@ public class PowerScheduleService {
      */
     private void scheduleNormalJob0(TimeExpressionType timeExpressionType, List<Long> appIds) {
 
-        long nowTime = System.currentTimeMillis();
-        long timeThreshold = nowTime + 2 * SCHEDULE_RATE;
+        long timeThreshold = System.currentTimeMillis() + 2 * SCHEDULE_RATE;
         Lists.partition(appIds, MAX_APP_NUM).forEach(partAppIds -> {
 
             try {
@@ -163,42 +167,9 @@ public class PowerScheduleService {
                     return;
                 }
 
-                // 1. 批量写日志表
-                Map<Long, Long> jobId2InstanceId = Maps.newHashMap();
                 log.info("[NormalScheduler] These {} jobs will be scheduled: {}.", timeExpressionType.name(), jobInfos);
 
-                jobInfos.forEach(jobInfo -> {
-                    Long instanceId = instanceService.create(jobInfo.getId(), jobInfo.getAppId(), jobInfo.getJobParams(), null, null, jobInfo.getNextTriggerTime(), null, null).getInstanceId();
-                    jobId2InstanceId.put(jobInfo.getId(), instanceId);
-                });
-                instanceInfoRepository.flush();
-
-                // 2. 推入时间轮中等待调度执行
-                jobInfos.forEach(jobInfoDO -> {
-
-                    Long instanceId = jobId2InstanceId.get(jobInfoDO.getId());
-
-                    long targetTriggerTime = jobInfoDO.getNextTriggerTime();
-                    long delay = 0;
-                    if (targetTriggerTime < nowTime) {
-                        log.warn("[Job-{}] schedule delay, expect: {}, current: {}", jobInfoDO.getId(), targetTriggerTime, System.currentTimeMillis());
-                    } else {
-                        delay = targetTriggerTime - nowTime;
-                    }
-
-                    InstanceTimeWheelService.schedule(instanceId, delay, () -> dispatchService.dispatch(jobInfoDO, instanceId, Optional.empty(), Optional.empty()));
-                });
-
-                // 3. 计算下一次调度时间（忽略5S内的重复执行，即CRON模式下最小的连续执行间隔为 SCHEDULE_RATE ms）
-                jobInfos.forEach(jobInfoDO -> {
-                    try {
-                        refreshJob(timeExpressionType, jobInfoDO);
-                    } catch (Exception e) {
-                        log.error("[Job-{}] refresh job failed.", jobInfoDO.getId(), e);
-                    }
-                });
-                jobInfoRepository.flush();
-
+                scheduleEach(jobInfos, jobInfo -> "Job-" + jobInfo.getId(), jobInfo -> scheduleJob(timeExpressionType, jobInfo));
 
             } catch (Exception e) {
                 log.error("[NormalScheduler] schedule {} job failed.", timeExpressionType.name(), e);
@@ -208,8 +179,7 @@ public class PowerScheduleService {
 
     private void scheduleWorkflowCore(List<Long> appIds) {
 
-        long nowTime = System.currentTimeMillis();
-        long timeThreshold = nowTime + 2 * SCHEDULE_RATE;
+        long timeThreshold = System.currentTimeMillis() + 2 * SCHEDULE_RATE;
         Lists.partition(appIds, MAX_APP_NUM).forEach(partAppIds -> {
             List<WorkflowInfoDO> wfInfos = workflowInfoRepository.findByAppIdInAndStatusAndTimeExpressionTypeAndNextTriggerTimeLessThanEqual(partAppIds, SwitchableStatus.ENABLE.getV(), TimeExpressionType.CRON.getV(), timeThreshold);
 
@@ -217,27 +187,7 @@ public class PowerScheduleService {
                 return;
             }
 
-            wfInfos.forEach(wfInfo -> {
-
-                // 1. 先生成调度记录，防止不调度的情况发生
-                Long wfInstanceId = workflowInstanceManager.create(wfInfo, null, wfInfo.getNextTriggerTime(), null);
-
-                // 2. 推入时间轮，准备调度执行
-                long delay = wfInfo.getNextTriggerTime() - System.currentTimeMillis();
-                if (delay < 0) {
-                    log.warn("[Workflow-{}] workflow schedule delay, expect:{}, actual: {}", wfInfo.getId(), wfInfo.getNextTriggerTime(), System.currentTimeMillis());
-                    delay = 0;
-                }
-                InstanceTimeWheelService.schedule(wfInstanceId, delay, () -> workflowInstanceManager.start(wfInfo, wfInstanceId));
-
-                // 3. 重新计算下一次调度时间并更新
-                try {
-                    refreshWorkflow(wfInfo);
-                } catch (Exception e) {
-                    log.error("[Workflow-{}] refresh workflow failed.", wfInfo.getId(), e);
-                }
-            });
-            workflowInfoRepository.flush();
+            scheduleEach(wfInfos, wfInfo -> "Workflow-" + wfInfo.getId(), this::scheduleWorkflow);
         });
     }
 
@@ -289,40 +239,99 @@ public class PowerScheduleService {
         });
     }
 
-    private void refreshJob(TimeExpressionType timeExpressionType, JobInfoDO jobInfo) {
-        LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
-        Long nextTriggerTime = timingStrategyService.calculateNextTriggerTime(jobInfo.getNextTriggerTime(), timeExpressionType, jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
-
-        JobInfoDO updatedJobInfo = new JobInfoDO();
-        BeanUtils.copyProperties(jobInfo, updatedJobInfo);
-
-        if (nextTriggerTime == null) {
-            log.warn("[Job-{}] this job won't be scheduled anymore, system will set the status to DISABLE!", jobInfo.getId());
-            updatedJobInfo.setStatus(SwitchableStatus.DISABLE.getV());
-        } else {
-            updatedJobInfo.setNextTriggerTime(nextTriggerTime);
+    /**
+     * 逐个调度，失败的在下一轮重试，不影响其他任务。数据库不可写时会全部失败，因此每种异常只打印一次堆栈
+     */
+    private <T> void scheduleEach(List<T> definitions, Function<T, String> name, Consumer<T> scheduler) {
+        Set<Class<?>> printed = Sets.newHashSet();
+        for (T definition : definitions) {
+            try {
+                scheduler.accept(definition);
+            } catch (Exception e) {
+                if (printed.add(e.getClass())) {
+                    log.error("[{}] schedule failed, try again in the next round.", name.apply(definition), e);
+                } else {
+                    log.error("[{}] schedule failed, try again in the next round: {}", name.apply(definition), e.toString());
+                }
+            }
         }
-        updatedJobInfo.setGmtModified(new Date());
-
-        jobInfoRepository.save(updatedJobInfo);
     }
 
-    private void refreshWorkflow(WorkflowInfoDO wfInfo) {
-        LifeCycle lifeCycle = LifeCycle.parse(wfInfo.getLifecycle());
-        Long nextTriggerTime = timingStrategyService.calculateNextTriggerTime(wfInfo.getNextTriggerTime(), TimeExpressionType.CRON, wfInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
+    private void scheduleJob(TimeExpressionType timeExpressionType, JobInfoDO jobInfo) {
 
-        WorkflowInfoDO updateEntity = new WorkflowInfoDO();
-        BeanUtils.copyProperties(wfInfo, updateEntity);
+        Long jobId = jobInfo.getId();
+        Long triggerTime = jobInfo.getNextTriggerTime();
 
+        // 1. 计算下一次调度时间（忽略5S内的重复执行，即CRON模式下最小的连续执行间隔为 SCHEDULE_RATE ms）
+        LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
+        Long nextTriggerTime = timingStrategyService.calculateNextTriggerTime(triggerTime, timeExpressionType, jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
+
+        // 2. 推进下次触发时间，写日志表
+        Long instanceId = scheduleOnce(
+                () -> jobInfoRepository.updateNextTriggerTime(jobId, triggerTime, Optional.ofNullable(nextTriggerTime).orElse(triggerTime), SwitchableStatus.ENABLE.getV(), calculateStatus(nextTriggerTime), new Date()),
+                () -> instanceService.create(jobId, jobInfo.getAppId(), jobInfo.getJobParams(), null, null, triggerTime, null, null).getInstanceId());
+        if (instanceId == null) {
+            log.info("[Job-{}] this trigger({}) has been scheduled by another server or the job has been changed, ignore.", jobId, triggerTime);
+            return;
+        }
         if (nextTriggerTime == null) {
-            log.warn("[Workflow-{}] this workflow won't be scheduled anymore, system will set the status to DISABLE!", wfInfo.getId());
-            updateEntity.setStatus(SwitchableStatus.DISABLE.getV());
-        } else {
-            updateEntity.setNextTriggerTime(nextTriggerTime);
+            log.warn("[Job-{}] this job won't be scheduled anymore, system will set the status to DISABLE!", jobId);
         }
 
-        updateEntity.setGmtModified(new Date());
-        workflowInfoRepository.save(updateEntity);
+        // 3. 推入时间轮中等待调度执行
+        long delay = triggerTime - System.currentTimeMillis();
+        if (delay < 0) {
+            log.warn("[Job-{}] schedule delay, expect: {}, current: {}", jobId, triggerTime, System.currentTimeMillis());
+            delay = 0;
+        }
+        InstanceTimeWheelService.schedule(instanceId, delay, () -> dispatchService.dispatch(jobInfo, instanceId, Optional.empty(), Optional.empty()));
+    }
+
+    private void scheduleWorkflow(WorkflowInfoDO wfInfo) {
+
+        Long wfId = wfInfo.getId();
+        Long triggerTime = wfInfo.getNextTriggerTime();
+
+        // 1. 计算下一次调度时间
+        LifeCycle lifeCycle = LifeCycle.parse(wfInfo.getLifecycle());
+        Long nextTriggerTime = timingStrategyService.calculateNextTriggerTime(triggerTime, TimeExpressionType.CRON, wfInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
+
+        // 2. 推进下次触发时间，生成调度记录
+        Long wfInstanceId = scheduleOnce(
+                () -> workflowInfoRepository.updateNextTriggerTime(wfId, triggerTime, Optional.ofNullable(nextTriggerTime).orElse(triggerTime), SwitchableStatus.ENABLE.getV(), calculateStatus(nextTriggerTime), new Date()),
+                () -> workflowInstanceManager.create(wfInfo, null, triggerTime, null));
+        if (wfInstanceId == null) {
+            log.info("[Workflow-{}] this trigger({}) has been scheduled by another server or the workflow has been changed, ignore.", wfId, triggerTime);
+            return;
+        }
+        if (nextTriggerTime == null) {
+            log.warn("[Workflow-{}] this workflow won't be scheduled anymore, system will set the status to DISABLE!", wfId);
+        }
+
+        // 3. 推入时间轮，准备调度执行
+        long delay = triggerTime - System.currentTimeMillis();
+        if (delay < 0) {
+            log.warn("[Workflow-{}] workflow schedule delay, expect:{}, actual: {}", wfId, triggerTime, System.currentTimeMillis());
+            delay = 0;
+        }
+        InstanceTimeWheelService.schedule(wfInstanceId, delay, () -> workflowInstanceManager.start(wfInfo, wfInstanceId));
+    }
+
+    /**
+     * 推进下次触发时间和创建实例必须同时生效：只有创建生效，下一轮会重复创建；只有推进生效，这次触发会丢失
+     * 事务提交后 server 宕机，实例由 InstanceStatusCheckService 恢复
+     * 创建工作流实例可能触发报警，需要在提交后执行，因此使用 WorkflowInstanceUpdater 的事务
+     *
+     * @param updateNextTriggerTime 推进下次触发时间，返回更新记录数量
+     * @param createInstance        创建实例，返回实例 ID
+     * @return 实例 ID，没有推进成功（已由其他 server 调度，或者用户修改了任务）则不创建，返回 null
+     */
+    private Long scheduleOnce(IntSupplier updateNextTriggerTime, Supplier<Long> createInstance) {
+        return workflowInstanceUpdater.executeInTransaction(() -> updateNextTriggerTime.getAsInt() == 0 ? null : createInstance.get());
+    }
+
+    private static int calculateStatus(Long nextTriggerTime) {
+        return nextTriggerTime == null ? SwitchableStatus.DISABLE.getV() : SwitchableStatus.ENABLE.getV();
     }
 
 }
