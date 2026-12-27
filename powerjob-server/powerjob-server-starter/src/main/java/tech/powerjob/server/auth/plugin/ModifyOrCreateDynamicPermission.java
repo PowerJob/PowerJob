@@ -1,12 +1,14 @@
 package tech.powerjob.server.auth.plugin;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.util.StreamUtils;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.server.auth.Permission;
 import tech.powerjob.server.auth.interceptor.DynamicPermissionPlugin;
 
 import javax.servlet.http.HttpServletRequest;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /**
@@ -24,11 +26,20 @@ public class ModifyOrCreateDynamicPermission implements DynamicPermissionPlugin 
         try {
             //获取请求body
             byte[] bodyBytes = StreamUtils.copyToByteArray(request.getInputStream());
-            String body = new String(bodyBytes, request.getCharacterEncoding());
+            String encoding = request.getCharacterEncoding();
+            String body = new String(bodyBytes, StringUtils.isBlank(encoding) ? StandardCharsets.UTF_8.name() : encoding);
+
+            // Spring MVC 从 InputStream 绑定 @RequestBody 时会跳过 UTF-8 BOM，
+            // 但 JsonUtils.parseMap(String) 不接受以 U+FEFF 开头的文本。
+            // 若不先去掉 BOM，带 id 的修改请求会在这里解析失败，
+            // 而 controller 仍能正常绑定并按 header 中的目标 id 执行修改。
+            if (body.startsWith("\uFEFF")) {
+                body = body.substring(1);
+            }
 
             Map<String, Object> inputParams = JsonUtils.parseMap(body);
 
-            Object id = inputParams.get("id");
+            Object id = inputParams == null ? null : inputParams.get("id");
 
             // 创建，不需要权限
             if (id == null) {
@@ -37,10 +48,11 @@ public class ModifyOrCreateDynamicPermission implements DynamicPermissionPlugin 
 
             return Permission.WRITE;
         } catch (Exception e) {
-            log.error("[ModifyOrCreateDynamicPermission] check permission failed, please fix the bug!!!", e);
+            log.error("[ModifyOrCreateDynamicPermission] check permission failed, require WRITE permission instead of allowing the request!", e);
         }
 
-        // 异常情况先放行，不影响功能使用，后续修复 BUG
-        return Permission.NONE;
+        // 无法确认是创建还是修改时必须 fail-closed：
+        // 解析失败不等于创建，放行会让任何已登录用户绕过 WRITE 校验修改他人的 app / namespace。
+        return Permission.WRITE;
     }
 }
