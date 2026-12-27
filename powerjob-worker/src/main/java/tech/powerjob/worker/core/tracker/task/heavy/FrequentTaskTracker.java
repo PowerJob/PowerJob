@@ -26,7 +26,7 @@ import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.TaskDO;
 
 import java.util.*;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -102,7 +102,10 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
         // 1. 初始化定时调度线程池
         String poolName = String.format("ftttp-%d", req.getInstanceId()) + "-%d";
         ThreadFactory factory = new ThreadFactoryBuilder().setNameFormat(poolName).build();
-        this.scheduledPool = Executors.newScheduledThreadPool(4, factory);
+        ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(4, factory);
+        // 固定延迟任务的下一次发射可能还没到时间，关闭线程池时直接丢弃，否则线程会一直等到那时才退出
+        pool.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        this.scheduledPool = pool;
         this.alertManager = constructAlertManager(req);
         // 2. 启动任务发射器
         launcher = new Launcher();
@@ -242,6 +245,10 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
 
             try {
                 checkStatus();
+                // 检查期间已经被销毁（比如用户停止），不需要上报
+                if (finished.get()) {
+                    return;
+                }
                 reportStatus();
             } catch (Exception e) {
                 log.warn("[FQTaskTracker-{}] check and report status failed.", instanceId, e);
