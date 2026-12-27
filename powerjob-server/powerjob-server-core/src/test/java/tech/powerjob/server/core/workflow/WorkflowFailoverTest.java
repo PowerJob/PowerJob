@@ -369,6 +369,93 @@ class WorkflowFailoverTest {
     }
 
     @Test
+    void retriedWorkflowWaitsForNodesWhichAreStillRunning() {
+        // a, b -> c
+        startWorkflow(dag(edge(0, 2), edge(1, 2), job(), job(), job()));
+        PEWorkflowDAG.Node running = node(1);
+        serverA.finish(node(0), InstanceStatus.FAILED);
+        serverA.service.markNodeAsSuccess(APP_ID, wfInstanceId, node(0).getNodeId());
+
+        serverA.service.retryWorkflowInstance(wfInstanceId, APP_ID);
+        assertWorkflow(WorkflowInstanceStatus.RUNNING);
+        assertNodes(InstanceStatus.SUCCEED, InstanceStatus.RUNNING, InstanceStatus.WAITING_DISPATCH);
+
+        serverA.finish(running, InstanceStatus.SUCCEED);
+        assertNodes(InstanceStatus.SUCCEED, InstanceStatus.SUCCEED, InstanceStatus.RUNNING);
+        serverA.finish(node(2), InstanceStatus.SUCCEED);
+        assertWorkflow(WorkflowInstanceStatus.SUCCEED);
+        assertEquals(3, dispatched.size(), "every node must be executed only once");
+    }
+
+    @Test
+    void decisionMadeByRetryIsSavedWhileOtherNodesAreRunning() {
+        // a -> decision -(false)-> c; b, c -> d
+        startWorkflow(dag(edge(0, 1), edge(1, 3, "false"), edge(2, 4), edge(3, 4), job(), decision("return true"), job(), job(), job()));
+        PEWorkflowDAG.Node running = node(2);
+        serverA.finish(node(0), InstanceStatus.FAILED);
+        serverA.service.markNodeAsSuccess(APP_ID, wfInstanceId, node(0).getNodeId());
+
+        serverA.service.retryWorkflowInstance(wfInstanceId, APP_ID);
+        assertNodes(InstanceStatus.SUCCEED, InstanceStatus.SUCCEED, InstanceStatus.RUNNING, InstanceStatus.CANCELED, InstanceStatus.WAITING_DISPATCH);
+
+        serverA.finish(running, InstanceStatus.SUCCEED);
+        assertNodes(InstanceStatus.SUCCEED, InstanceStatus.SUCCEED, InstanceStatus.SUCCEED, InstanceStatus.CANCELED, InstanceStatus.RUNNING);
+    }
+
+    @Test
+    void retriedParentWaitsForNestedWorkflowWhichIsAlreadyRunningAgain() {
+        startWorkflow(dag(edge(0, 1), nested(saveWorkflow(dag(job()))), job()));
+        Long parent = wfInstanceId;
+        Long child = node(0).getInstanceId();
+        wfInstanceId = child;
+        serverA.finish(node(0), InstanceStatus.FAILED);
+
+        serverA.service.retryWorkflowInstance(child, APP_ID);
+        serverA.service.retryWorkflowInstance(parent, APP_ID);
+        assertWorkflow(WorkflowInstanceStatus.RUNNING);
+        PEWorkflowDAG.Node running = node(0);
+        wfInstanceId = parent;
+        assertNodes(InstanceStatus.RUNNING, InstanceStatus.WAITING_DISPATCH);
+
+        wfInstanceId = child;
+        serverA.finish(running, InstanceStatus.SUCCEED);
+        wfInstanceId = parent;
+        assertNodes(InstanceStatus.SUCCEED, InstanceStatus.RUNNING);
+    }
+
+    @Test
+    void workflowWhichMovedOnBeforeItWasStartedIsNotFinished() {
+        // a, b -> c
+        startWorkflow(dag(edge(0, 2), edge(1, 2), job(), job(), job()));
+        PEWorkflowDAG.Node running = node(1);
+        serverA.finish(node(0), InstanceStatus.FAILED);
+        // The retry is saved, but the workflow can't be started. Meanwhile, b finishes and a is executed again.
+        serverA.beforeSave = () -> serverA.lockFailures.put(wfInstanceId, new CannotAcquireLockException("lock wait timeout exceeded"));
+        serverA.service.retryWorkflowInstance(wfInstanceId, APP_ID);
+        serverB.finish(running, InstanceStatus.SUCCEED);
+        assertWorkflow(WorkflowInstanceStatus.WAITING);
+        assertNodes(InstanceStatus.RUNNING, InstanceStatus.SUCCEED, InstanceStatus.WAITING_DISPATCH);
+
+        oneMinuteLater();
+        serverB.checker.checkWorkflowInstance();
+
+        assertWorkflow(WorkflowInstanceStatus.RUNNING);
+        assertNodes(InstanceStatus.RUNNING, InstanceStatus.SUCCEED, InstanceStatus.WAITING_DISPATCH);
+    }
+
+    @Test
+    void retriedWorkflowSucceedsIfNothingIsLeftToDo() {
+        startWorkflow(dag(job()));
+        serverA.finish(node(0), InstanceStatus.FAILED);
+        serverA.service.markNodeAsSuccess(APP_ID, wfInstanceId, node(0).getNodeId());
+
+        serverA.service.retryWorkflowInstance(wfInstanceId, APP_ID);
+
+        assertWorkflow(WorkflowInstanceStatus.SUCCEED);
+        assertEquals(1, dispatched.size());
+    }
+
+    @Test
     void workflowExceedingItsInstanceLimitFails() {
         startWorkflow(dag(job()));
         workflow.setMaxWfInstanceNum(1);
