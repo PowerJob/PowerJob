@@ -54,7 +54,7 @@ public class WorkerRequestHandlerImpl extends AbWorkerRequestHandler {
 
     @Override
     protected AskResponse processTaskTrackerReportInstanceStatus0(TaskTrackerReportInstanceStatusReq req, TtReportInstanceStatusEvent event) throws Exception {
-        // 2021/02/05 如果是工作流中的实例先尝试更新上下文信息，再更新实例状态，这里一定不会有异常
+        // 2021/02/05 如果是工作流中的实例先尝试更新上下文信息，再更新实例状态，只有数据库暂时不可用时才会抛出异常，由 worker 重新上报
         if (req.getWfInstanceId() != null && !CollectionUtils.isEmpty(req.getAppendedWfContext())) {
             // 更新工作流上下文信息
             workflowInstanceManager.updateWorkflowContext(req.getWfInstanceId(),req.getAppendedWfContext());
