@@ -55,7 +55,7 @@ public class DailyTimeIntervalStrategyHandler implements TimingStrategyHandler {
             throw new IllegalArgumentException("endTime should after startTime!");
         }
 
-        TimeUnit unit = StringUtils.isEmpty(ep.intervalUnit) ? TimeUnit.SECONDS : TimeUnit.valueOf(ep.intervalUnit);
+        TimeUnit unit = parseIntervalUnit(ep.intervalUnit);
         long factor = unit.toMillis(1);
         if (ep.interval <= 0 || unit.toMillis(ep.interval) <= 0
                 || (factor > 0 && ep.interval > Long.MAX_VALUE / factor)) {
@@ -72,7 +72,7 @@ public class DailyTimeIntervalStrategyHandler implements TimingStrategyHandler {
         DailyTimeIntervalExpress ep = JsonUtils.parseObject(timeExpression, DailyTimeIntervalExpress.class);
 
         // 间隔时间
-        TimeUnit timeUnit = Optional.ofNullable(ep.intervalUnit).map(TimeUnit::valueOf).orElse(TimeUnit.SECONDS);
+        TimeUnit timeUnit = parseIntervalUnit(ep.intervalUnit);
         long interval = timeUnit.toMillis(ep.interval);
 
         long base = startTime != null && preTriggerTime < startTime ? startTime : preTriggerTime;
@@ -141,6 +141,10 @@ public class DailyTimeIntervalStrategyHandler implements TimingStrategyHandler {
         // 已结束，重新计算第二天时间
         simpleSetCalendar(calendar, 0, 0, 0);
         return calculateInRangeTime(DateUtils.addDays(calendar.getTime(), 1).getTime(), ep);
+    }
+
+    private static TimeUnit parseIntervalUnit(String intervalUnit) {
+        return StringUtils.isEmpty(intervalUnit) ? TimeUnit.SECONDS : TimeUnit.valueOf(intervalUnit);
     }
 
     private static void simpleSetCalendar(Calendar calendar, int h, int m, int s) {

@@ -65,6 +65,17 @@ class DailyTimeIntervalBoundaryTest {
     }
 
     @Test
+    void usesSecondsWhenTheUnitIsMissing() throws Exception {
+        String empty = expression(30, "", "[]");
+        for (String rule : new String[] {empty, empty.replace("\"intervalUnit\":\"\",", ""), empty.replace("\"intervalUnit\":\"\"", "\"intervalUnit\":null")}) {
+            handler.validate(rule);
+            assertEquals(Long.valueOf(at("2026-09-30 18:00:30")),
+                    handler.calculateNextTriggerTime(at("2026-09-30 18:00:00"), rule, null, null));
+        }
+        assertThrows(IllegalArgumentException.class, () -> handler.validate(expression(30, "SECOND", "[]")));
+    }
+
+    @Test
     void rejectsNonPositiveIntervalsInvalidWeekdaysAndOverflow() {
         for (long interval : new long[] {0, -1, Long.MAX_VALUE}) {
             assertThrows(IllegalArgumentException.class, () -> handler.validate(expression(interval, "SECONDS", "[]")));
