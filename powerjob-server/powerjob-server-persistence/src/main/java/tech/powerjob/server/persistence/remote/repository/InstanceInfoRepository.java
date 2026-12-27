@@ -78,7 +78,6 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
      */
     @Transactional(rollbackOn = Exception.class)
     @Modifying
-    @CanIgnoreReturnValue
     @Query(value = "update InstanceInfoDO set status = :status,  actualTriggerTime = :actualTriggerTime, taskTrackerAddress = :taskTrackerAddress, gmtModified = :modifyTime where instanceId = :instanceId and status = :oldStatus")
     int update4TriggerSucceed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus);
 

@@ -176,18 +176,36 @@ public class DispatchService {
         // 构造任务调度请求
         ServerScheduleJobReq req = constructServerScheduleJobReq(jobInfo, instanceInfo, workerIpList);
 
-        // 发送请求（不可靠，需要一个后台线程定期轮询状态）
         WorkerInfo taskTracker = taskTrackerSelectorService.select(jobInfo, instanceInfo, suitableWorkers);
         String taskTrackerAddress = taskTracker.getAddress();
 
-        URL workerUrl = ServerURLFactory.dispatchJob2Worker(taskTrackerAddress);
-        transportService.tell(taskTracker.getProtocol(), workerUrl, req);
-        log.info("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] successfully: {}.", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, req);
-
-        // 修改状态
-        instanceInfoRepository.update4TriggerSucceed(instanceId, WAITING_WORKER_RECEIVE.getV(), current, taskTrackerAddress, now, instanceInfo.getStatus());
+        // 先修改状态再发送请求：修改失败则不发送，等待重新派发，不会重复执行；修改后请求没有送达，则在等待接收超时后重新派发，不会漏执行
+        int updated;
+        try {
+            updated = instanceInfoRepository.update4TriggerSucceed(instanceId, WAITING_WORKER_RECEIVE.getV(), current, taskTrackerAddress, now, instanceInfo.getStatus());
+        } catch (Exception e) {
+            // 时间轮不会打印异常
+            log.error("[Dispatcher-{}|{}] cancel dispatch due to failed to update the status, InstanceStatusCheckService will dispatch it later: {}", jobId, instanceId, e.toString());
+            throw e;
+        }
+        if (updated == 0) {
+            log.warn("[Dispatcher-{}|{}] cancel dispatch due to instance has been dispatched or canceled in the meantime", jobId, instanceId);
+            return;
+        }
         // 装载缓存
         instanceMetadataService.loadJobInfo(instanceId, jobInfo);
+
+        // 发送请求（不可靠，需要一个后台线程定期轮询状态）
+        URL workerUrl = ServerURLFactory.dispatchJob2Worker(taskTrackerAddress);
+        try {
+            transportService.tell(taskTracker.getProtocol(), workerUrl, req);
+        } catch (Exception e) {
+            log.error("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] failed: {}", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, e.toString());
+            // 请求没有发出，直接恢复为等待派发，无需等到接收超时
+            redispatchAsync(instanceId, WAITING_WORKER_RECEIVE.getV());
+            throw e;
+        }
+        log.info("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] successfully: {}.", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, req);
     }
 
     /**

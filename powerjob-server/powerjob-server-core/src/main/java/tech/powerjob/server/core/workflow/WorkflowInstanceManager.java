@@ -11,6 +11,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.BeanUtils;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.WorkflowContextConstant;
 import tech.powerjob.common.enums.InstanceStatus;
@@ -132,8 +133,8 @@ public class WorkflowInstanceManager {
             newWfInstance.setDag(JSON.toJSONString(dag));
             workflowInstanceInfoRepository.saveAndFlush(newWfInstance);
         } catch (Exception e) {
-            if (parentWfInstanceId != null && e instanceof DataAccessException) {
-                // 子工作流实例随上层工作流的事务一起创建，此时整个事务已经失效，只能由上层工作流处理
+            if (e instanceof DataAccessException && TransactionSynchronizationManager.isActualTransactionActive()) {
+                // 工作流实例随定时调度或上层工作流的事务一起创建，此时整个事务已经失效，只能由事务的发起方处理
                 throw e;
             }
             if (dag != null) {

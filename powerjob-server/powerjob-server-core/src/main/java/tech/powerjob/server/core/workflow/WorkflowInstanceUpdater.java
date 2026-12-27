@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * 修改工作流实例的统一入口
@@ -47,30 +48,43 @@ public class WorkflowInstanceUpdater {
     }
 
     /**
+     * 在事务中执行，抛出异常则回滚，期间通过 {@link #afterCommit(Runnable)} 提交的操作在事务提交后执行。不允许嵌套调用
+     *
+     * @param action 需要在事务中执行的逻辑
+     * @return 执行结果
+     */
+    public <T> T executeInTransaction(Supplier<T> action) {
+        if (afterCommitActions.get() != null) {
+            throw new IllegalStateException("can't update a workflow instance inside another update");
+        }
+        List<Runnable> actions = new ArrayList<>();
+        afterCommitActions.set(actions);
+        T result;
+        try {
+            result = transactionTemplate.execute(status -> action.get());
+        } finally {
+            afterCommitActions.remove();
+        }
+        actions.forEach(this::runSafely);
+        return result;
+    }
+
+    /**
      * 锁定并修改工作流实例，抛出异常则回滚。不允许嵌套调用，避免各 server 以不同的顺序持有多个锁
      *
      * @param wfInstanceId 工作流实例 ID
      * @param action       修改逻辑，参数为锁定后读取的工作流实例
      */
     public void update(Long wfInstanceId, Consumer<WorkflowInstanceInfoDO> action) {
-        if (afterCommitActions.get() != null) {
-            throw new IllegalStateException("can't update a workflow instance inside another update");
-        }
-        List<Runnable> actions = new ArrayList<>();
-        afterCommitActions.set(actions);
-        try {
-            transactionTemplate.executeWithoutResult(status -> {
-                Optional<WorkflowInstanceInfoDO> wfInstanceOpt = workflowInstanceInfoRepository.findWithLockByWfInstanceId(wfInstanceId);
-                if (!wfInstanceOpt.isPresent()) {
-                    log.error("[WorkflowInstanceUpdater] can't find metadata by workflowInstanceId({}).", wfInstanceId);
-                    return;
-                }
-                action.accept(wfInstanceOpt.get());
-            });
-        } finally {
-            afterCommitActions.remove();
-        }
-        actions.forEach(this::runSafely);
+        executeInTransaction(() -> {
+            Optional<WorkflowInstanceInfoDO> wfInstanceOpt = workflowInstanceInfoRepository.findWithLockByWfInstanceId(wfInstanceId);
+            if (!wfInstanceOpt.isPresent()) {
+                log.error("[WorkflowInstanceUpdater] can't find metadata by workflowInstanceId({}).", wfInstanceId);
+                return null;
+            }
+            action.accept(wfInstanceOpt.get());
+            return null;
+        });
     }
 
     /**
