@@ -36,6 +36,7 @@ public class MuCSInitializer implements CSInitializer {
     private MuServerHandler serverHandler;
     private MuWorkerHandler workerHandler;
     private MuConnectionManager connectionManager;
+    private MuTransporter transporter;
 
     @Override
     public String type() {
@@ -142,7 +143,8 @@ public class MuCSInitializer implements CSInitializer {
 
     @Override
     public Transporter buildTransporter() {
-        return new MuTransporter(channelManager, config.getServerType(), connectionManager);
+        transporter = new MuTransporter(channelManager, config.getServerType(), connectionManager);
+        return transporter;
     }
 
     @Override
@@ -167,6 +169,9 @@ public class MuCSInitializer implements CSInitializer {
             Thread.currentThread().interrupt();
             log.warn("[MuCSInitializer] Interrupted while closing channels", e);
         } finally {
+            if (transporter != null) {
+                transporter.close();
+            }
             if (bossGroup != null) {
                 bossGroup.shutdownGracefully();
             }
