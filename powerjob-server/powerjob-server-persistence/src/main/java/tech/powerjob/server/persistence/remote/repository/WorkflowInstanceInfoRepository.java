@@ -2,9 +2,13 @@ package tech.powerjob.server.persistence.remote.repository;
 
 import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.QueryHints;
 
+import javax.persistence.LockModeType;
+import javax.persistence.QueryHint;
 import javax.transaction.Transactional;
 import java.util.Date;
 import java.util.List;
@@ -24,6 +28,16 @@ public interface WorkflowInstanceInfoRepository extends JpaRepository<WorkflowIn
      * @return 工作流实例
      */
     Optional<WorkflowInstanceInfoDO> findByWfInstanceId(Long wfInstanceId);
+
+    /**
+     * 查找并锁定对应工作流实例，锁在事务结束后释放，因此必须在事务中调用
+     * 持有锁的 server 停顿或宕机时，锁可能长时间不会释放。worker 等待响应的时间为 5s，因此最多等待 3s，避免占满处理上报的线程
+     * @param wfInstanceId 实例 ID
+     * @return 工作流实例
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "javax.persistence.query.timeout", value = "3000"))
+    Optional<WorkflowInstanceInfoDO> findWithLockByWfInstanceId(Long wfInstanceId);
 
     /**
      * 删除历史数据，JPA自带的删除居然是根据ID循环删，2000条数据删了几秒，也太拉垮了吧...
@@ -53,4 +67,23 @@ public interface WorkflowInstanceInfoRepository extends JpaRepository<WorkflowIn
      * @return 工作流实例列表
      */
     List<WorkflowInstanceInfoDO> findByAppIdInAndStatusAndExpectedTriggerTimeLessThan(List<Long> appIds, int status, long time);
+
+    /**
+     * 查询最近没有变化的工作流实例，仅返回 ID，避免一次加载大量的 DAG 和上下文
+     * @param appIds 应用 ID 列表
+     * @param status 状态
+     * @param time 更新时间阈值
+     * @return 工作流实例 ID 列表
+     */
+    @Query(value = "select wfInstanceId from WorkflowInstanceInfoDO where appId in ?1 and status = ?2 and gmtModified < ?3")
+    List<Long> selectWfInstanceIdByAppIdInAndStatusAndGmtModifiedBefore(List<Long> appIds, int status, Date time);
+
+    /**
+     * 查询一段时间之前处于对应状态的工作流实例
+     * @param wfInstanceIds 实例 ID 列表
+     * @param status 状态列表
+     * @param time 更新时间阈值
+     * @return 工作流实例列表
+     */
+    List<WorkflowInstanceInfoDO> findByWfInstanceIdInAndStatusInAndGmtModifiedBefore(List<Long> wfInstanceIds, List<Integer> status, Date time);
 }
