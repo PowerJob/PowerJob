@@ -215,4 +215,10 @@ public class MuTransporter implements Transporter {
         }
     }
 
+    /**
+     * Release the timeout thread. Requests which are still pending keep their timeout, new ones are rejected
+     */
+    void close() {
+        timeoutScheduler.shutdown();
+    }
 }
