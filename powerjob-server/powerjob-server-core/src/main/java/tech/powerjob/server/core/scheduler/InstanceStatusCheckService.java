@@ -141,15 +141,17 @@ public class InstanceStatusCheckService {
      */
     public void checkWaitingWorkerReceiveInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
+        // 归属权是否稳定与超时阈值必须基于同一时间判断，否则检查期间的停顿（比如查询被数据库故障阻塞）会使正常的实例超时
+        long now = System.currentTimeMillis();
         // 根据超时未上报判断失联，因此只检查归属权已经稳定的 AppGroup，避免将切换（重启）期间的上报中断误判为超时
-        List<Long> allAppIds = appOwnershipService.listStableOwnedAppIds();
+        List<Long> allAppIds = appOwnershipService.listStableOwnedAppIds(now);
         if (CollectionUtils.isEmpty(allAppIds)) {
             log.info("[InstanceStatusChecker] current server has no stable owned app's job to check");
             return;
         }
         try {
             // 检查 WAITING_WORKER_RECEIVE 状态的任务
-            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(this::handleWaitingWorkerReceiveInstance);
+            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(partAppIds -> handleWaitingWorkerReceiveInstance(partAppIds, now));
         } catch (Exception e) {
             log.error("[InstanceStatusChecker] WaitingWorkerReceiveInstance status check failed.", e);
         }
@@ -162,6 +164,13 @@ public class InstanceStatusCheckService {
      */
     public void checkRunningInstance() {
         Stopwatch stopwatch = Stopwatch.createStarted();
+        // 归属权是否稳定与超时阈值必须基于同一时间判断，原因同上
+        long now = System.currentTimeMillis();
+        // 与切换（重启）不同，此时 worker 通常仍能找到本机，秒级任务不会停止，因此所有实例都需要等待 worker 重新上报
+        if (appOwnershipService.mayHaveLostReports(now)) {
+            log.warn("[InstanceStatusChecker] reports of workers may have been lost recently, skip check running instance");
+            return;
+        }
         // 查询 DB 获取该 Server 需要负责的 AppGroup
         List<Long> allAppIds = appInfoRepository.listAppIdByCurrentServer(transportService.defaultProtocol().getAddress());
         if (CollectionUtils.isEmpty(allAppIds)) {
@@ -170,8 +179,8 @@ public class InstanceStatusCheckService {
         }
         try {
             // 检查 RUNNING 状态的任务（一定时间没收到 TaskTracker 的状态报告，视为失败）
-            Set<Long> stableAppIds = new HashSet<>(appOwnershipService.listStableOwnedAppIds());
-            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(partAppIds -> handleRunningInstance(partAppIds, stableAppIds));
+            Set<Long> stableAppIds = new HashSet<>(appOwnershipService.listStableOwnedAppIds(now));
+            Lists.partition(allAppIds, MAX_BATCH_NUM_APP).forEach(partAppIds -> handleRunningInstance(partAppIds, stableAppIds, now));
         } catch (Exception e) {
             log.error("[InstanceStatusChecker] RunningInstance status check failed.", e);
         }
@@ -237,9 +246,9 @@ public class InstanceStatusCheckService {
 
     }
 
-    private void handleWaitingWorkerReceiveInstance(List<Long> partAppIds) {
+    private void handleWaitingWorkerReceiveInstance(List<Long> partAppIds, long now) {
         // 2. 检查 WAITING_WORKER_RECEIVE 状态的任务
-        long threshold = System.currentTimeMillis() - RECEIVE_TIMEOUT_MS;
+        long threshold = now - RECEIVE_TIMEOUT_MS;
         List<BriefInstanceInfo> waitingWorkerReceiveInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndActualTriggerTimeLessThan(partAppIds, InstanceStatus.WAITING_WORKER_RECEIVE.getV(), threshold, PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         while (!waitingWorkerReceiveInstances.isEmpty()) {
             log.warn("[InstanceStatusChecker] find some instance didn't receive any reply from worker, try to redispatch: {}", waitingWorkerReceiveInstances.stream().map(BriefInstanceInfo::getInstanceId).collect(Collectors.toList()));
@@ -248,17 +257,16 @@ public class InstanceStatusCheckService {
                 dispatchService.redispatchBatchAsyncLockFree(partition.stream().map(BriefInstanceInfo::getInstanceId).collect(Collectors.toList()), InstanceStatus.WAITING_WORKER_RECEIVE.getV());
             }
             // 重新查询
-            threshold = System.currentTimeMillis() - RECEIVE_TIMEOUT_MS;
             waitingWorkerReceiveInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndActualTriggerTimeLessThan(partAppIds, InstanceStatus.WAITING_WORKER_RECEIVE.getV(), threshold, PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         }
     }
 
-    private void handleRunningInstance(List<Long> appIds, Set<Long> stableAppIds) {
+    private void handleRunningInstance(List<Long> appIds, Set<Long> stableAppIds, long now) {
         // 存在移除操作，需要重新创建集合
         List<Long> partAppIds = Lists.newArrayList(appIds);
         // 3. 检查 RUNNING 状态的任务（一定时间没收到 TaskTracker 的状态报告，视为失败）
-        long threshold = System.currentTimeMillis() - RUNNING_TIMEOUT_MS;
-        List<BriefInstanceInfo> failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), new Date(threshold), PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
+        Date threshold = new Date(now - RUNNING_TIMEOUT_MS);
+        List<BriefInstanceInfo> failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), threshold, PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         while (!failedInstances.isEmpty()) {
             // collect job id
             Set<Long> jobIds = failedInstances.stream().map(BriefInstanceInfo::getJobId).collect(Collectors.toSet());
@@ -298,8 +306,7 @@ public class InstanceStatusCheckService {
             if (partAppIds.isEmpty()) {
                 break;
             }
-            threshold = System.currentTimeMillis() - RUNNING_TIMEOUT_MS;
-            failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), new Date(threshold), PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
+            failedInstances = instanceInfoRepository.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(partAppIds, InstanceStatus.RUNNING.getV(), threshold, PageRequest.of(0, MAX_BATCH_NUM_INSTANCE));
         }
 
     }

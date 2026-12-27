@@ -6,6 +6,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.info.BuildProperties;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import tech.powerjob.common.exception.PowerJobException;
@@ -36,6 +37,8 @@ public class ServerInfoServiceImpl implements ServerInfoService {
 
     private final ServerInfoRepository serverInfoRepository;
 
+    private final ApplicationEventPublisher eventPublisher;
+
     private static final long MAX_SERVER_CLUSTER_SIZE = 10000;
 
     private static final String SERVER_INIT_LOCK = "server_init_lock";
@@ -43,7 +46,7 @@ public class ServerInfoServiceImpl implements ServerInfoService {
 
 
     @Autowired
-    public ServerInfoServiceImpl(LockService lockService, ServerInfoRepository serverInfoRepository) {
+    public ServerInfoServiceImpl(LockService lockService, ServerInfoRepository serverInfoRepository, ApplicationEventPublisher eventPublisher) {
 
         this.serverInfo = new ServerInfo();
 
@@ -51,6 +54,7 @@ public class ServerInfoServiceImpl implements ServerInfoService {
         serverInfo.setIp(ip);
         serverInfo.setBornTime(System.currentTimeMillis());
         this.serverInfoRepository = serverInfoRepository;
+        this.eventPublisher = eventPublisher;
 
         Stopwatch sw = Stopwatch.createStarted();
 
@@ -91,6 +95,7 @@ public class ServerInfoServiceImpl implements ServerInfoService {
     @Scheduled(fixedRate = 15000, initialDelay = 15000)
     public void heartbeat() {
         serverInfoRepository.updateGmtModifiedByIp(serverInfo.getIp(), new Date());
+        eventPublisher.publishEvent(new ServerHeartbeatEvent(System.currentTimeMillis()));
     }
 
 

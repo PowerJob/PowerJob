@@ -4,6 +4,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enums.*;
 import tech.powerjob.common.request.ServerScheduleJobReq;
+import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.server.common.module.WorkerInfo;
 import tech.powerjob.server.core.instance.InstanceManager;
 import tech.powerjob.server.core.instance.InstanceMetadataService;
@@ -29,6 +32,7 @@ import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.repository.*;
 import tech.powerjob.server.remote.server.election.AppOwnershipService;
+import tech.powerjob.server.remote.server.self.ServerHeartbeatEvent;
 import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -41,6 +45,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -198,13 +203,7 @@ class ServerFailoverTest {
         } else {
             serverA.takeOver(JUST_NOW);
         }
-        serverA.checkSilentInstances();
-        assertStatus(status);
-
-        serverA.readySince(LONG_AGO);
-        serverA.takeOver(LONG_AGO);
-        serverA.checkSilentInstances();
-        assertStatus(timedOut);
+        assertNotTimedOutUntilStable(status, timedOut);
     }
 
     @Test
@@ -229,6 +228,76 @@ class ServerFailoverTest {
         serverA.checkSilentInstances();
 
         assertStatus(InstanceStatus.RUNNING);
+    }
+
+    @ParameterizedTest(name = "recovered={0}: {1} -> {2}")
+    @CsvSource({
+            "false, WAITING_WORKER_RECEIVE, WAITING_DISPATCH", "true, WAITING_WORKER_RECEIVE, WAITING_DISPATCH",
+            "false, RUNNING, FAILED", "true, RUNNING, FAILED"
+    })
+    void instanceIsNotTimedOutAfterItsReportsMayHaveBeenLost(boolean recovered, InstanceStatus status, InstanceStatus timedOut) {
+        saveInstance(status);
+        serverA.databaseOutage(recovered);
+        assertNotTimedOutUntilStable(status, timedOut);
+    }
+
+    private void assertNotTimedOutUntilStable(InstanceStatus status, InstanceStatus timedOut) {
+        serverA.checkSilentInstances();
+        assertStatus(status);
+
+        serverA.readySince(LONG_AGO);
+        serverA.takeOver(LONG_AGO);
+        serverA.checkSilentInstances();
+        assertStatus(timedOut);
+    }
+
+    @ParameterizedTest(name = "recovered={0}")
+    @ValueSource(booleans = {false, true})
+    void frequentInstanceIsNotTimedOutEitherAfterItsReportsMayHaveBeenLost(boolean recovered) {
+        // Unlike after a failover or a restart, its worker could still find this server and kept it running.
+        makeFrequent();
+        saveInstance(InstanceStatus.RUNNING);
+        serverA.databaseOutage(recovered);
+
+        serverA.checkSilentInstances();
+
+        assertStatus(InstanceStatus.RUNNING);
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"WAITING_WORKER_RECEIVE", "RUNNING"})
+    void instanceDoesNotBecomeOverdueWhileTheCheckIsBlocked(InstanceStatus status) {
+        // Reported 58.5s ago, the first query then takes 2s. The first app is queried again because of its silent
+        // instance, the last one belongs to the next batch of apps.
+        long silent = 1L;
+        long nextBatch = 2L;
+        saveInstance(silent, job.getId(), status);
+        saveInstance(status);
+        reportedBefore(INSTANCE_ID, app.getId(), 58_500);
+        AppInfoDO lastApp = null;
+        for (int i = 0; i < 10; i++) {
+            lastApp = new AppInfoDO();
+            lastApp.setAppName("app" + i);
+            lastApp.setCurrentServer(serverA.address);
+            lastApp = apps.saveAndFlush(lastApp);
+        }
+        saveInstance(nextBatch, job.getId(), status);
+        reportedBefore(nextBatch, lastApp.getId(), 58_500);
+        serverA.onSilentInstanceQuery = () -> CommonUtils.easySleep(2000);
+
+        serverA.checkSilentInstances();
+
+        assertStatus(status);
+        assertEquals(status.getV(), instances.findByInstanceId(nextBatch).getStatus());
+        assertNotEquals(status.getV(), instances.findByInstanceId(silent).getStatus());
+    }
+
+    private void reportedBefore(long instanceId, long appId, long millis) {
+        InstanceInfoDO instance = instances.findByInstanceId(instanceId);
+        instance.setAppId(appId);
+        instance.setActualTriggerTime(System.currentTimeMillis() - millis);
+        instance.setGmtModified(new Date(System.currentTimeMillis() - millis));
+        instances.saveAndFlush(instance);
     }
 
     @Test
@@ -311,6 +380,8 @@ class ServerFailoverTest {
         private final List<WorkerInfo> workers = new ArrayList<>();
         private Runnable onWorkerLookup = () -> {
         };
+        private Runnable onSilentInstanceQuery = () -> {
+        };
         private Long jobWithoutWorker;
         private final TransportService transport = mock(TransportService.class);
         private AppOwnershipService ownership;
@@ -337,12 +408,36 @@ class ServerFailoverTest {
             ownership = new AppOwnershipService(transport, apps);
             readySince(LONG_AGO);
             dispatcher = new DispatchService(transport, cluster, completion, mock(InstanceMetadataService.class), instances, ownership, selector);
+            InstanceInfoRepository queried = mock(InstanceInfoRepository.class, delegatesTo(instances));
+            doAnswer(call -> afterFirstQuery(instances.selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3))))
+                    .when(queried).selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(any(), anyInt(), any(), any());
+            doAnswer(call -> afterFirstQuery(instances.selectBriefInfoByAppIdInAndStatusAndActualTriggerTimeLessThan(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3))))
+                    .when(queried).selectBriefInfoByAppIdInAndStatusAndActualTriggerTimeLessThan(any(), anyInt(), anyLong(), any());
             checker = new InstanceStatusCheckService(transport, dispatcher, completion, mock(WorkflowInstanceManager.class), ownership,
-                    apps, jobs, instances, mock(WorkflowInfoRepository.class), mock(WorkflowInstanceInfoRepository.class));
+                    apps, jobs, queried, mock(WorkflowInfoRepository.class), mock(WorkflowInstanceInfoRepository.class));
+        }
+
+        private <T> List<T> afterFirstQuery(List<T> found) {
+            if (!found.isEmpty()) {
+                Runnable action = onSilentInstanceQuery;
+                onSilentInstanceQuery = () -> {
+                };
+                action.run();
+            }
+            return found;
         }
 
         private void readySince(long millisAgo) {
+            ownership.onApplicationReady();
             ReflectionTestUtils.setField(ownership, "readyTime", System.currentTimeMillis() - millisAgo);
+            ReflectionTestUtils.setField(ownership, "recoveredTime", 0L);
+        }
+
+        private void databaseOutage(boolean recovered) {
+            ownership.onHeartbeat(new ServerHeartbeatEvent(System.currentTimeMillis() - LONG_AGO));
+            if (recovered) {
+                ownership.onHeartbeat(new ServerHeartbeatEvent(System.currentTimeMillis()));
+            }
         }
 
         private void takeOver(long millisAgo) {
