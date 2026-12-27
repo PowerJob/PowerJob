@@ -82,6 +82,19 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
     @Query(value = "update InstanceInfoDO set status = :status,  actualTriggerTime = :actualTriggerTime, taskTrackerAddress = :taskTrackerAddress, gmtModified = :modifyTime where instanceId = :instanceId and status = :oldStatus")
     int update4TriggerSucceed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus);
 
+    /**
+     * 重置已结束的任务实例，清空上一次执行的记录（重试专用）
+     *
+     * @param instanceId          任务实例ID，分布式唯一
+     * @param status              状态
+     * @param expectedTriggerTime 预计触发时间
+     * @param oldStatus           旧状态
+     * @return 更新记录数量
+     */
+    @Transactional(rollbackOn = Exception.class)
+    @Modifying
+    @Query(value = "update InstanceInfoDO set status = :status, expectedTriggerTime = :expectedTriggerTime, actualTriggerTime = null, finishedTime = null, taskTrackerAddress = null, result = null where instanceId = :instanceId and status = :oldStatus")
+    int update4Retry(@Param("instanceId") long instanceId, @Param("status") int status, @Param("expectedTriggerTime") long expectedTriggerTime, @Param("oldStatus") int oldStatus);
 
     @Transactional(rollbackOn = Exception.class)
     @Modifying
