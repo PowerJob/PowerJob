@@ -1,5 +1,6 @@
 package tech.powerjob.worker.persistence.fs.impl;
 
+import com.google.common.io.ByteStreams;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
@@ -8,6 +9,8 @@ import tech.powerjob.worker.common.utils.PowerFileUtils;
 import tech.powerjob.worker.persistence.fs.FsService;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 
 /**
  * 本地磁盘
@@ -23,7 +26,7 @@ public class LocalDiskFsService implements FsService {
     private static final String FILE_NAME_PATTERN = "%s.powerjob";
 
     private final File file;
-    private final BufferedWriter bufferedWriter;
+    private final RandomAccessFile writer;
 
     private final BufferedReader bufferedReader;
 
@@ -35,10 +38,10 @@ public class LocalDiskFsService implements FsService {
         this.file = new File(filePath);
         FileUtils.createParentDirectories(file);
 
-        // 在使用 BufferedReader 包装 FileReader 的情况下，不需要单独关闭 FileReader。当你调用 BufferedReader 的 close() 方法时，它会负责关闭它所包装的 FileReader。这是因为 BufferedReader.close() 方法内部会调用它所包装的流的 close() 方法，确保所有相关资源都被释放，包括底层的文件句柄
-        FileWriter fileWriter = new FileWriter(file);
-        this.bufferedWriter = new BufferedWriter(fileWriter);
-        this.bufferedReader = new BufferedReader(new FileReader(file));
+        this.writer = new RandomAccessFile(file, "rw");
+        // 清空可能残留的内容
+        this.writer.setLength(0);
+        this.bufferedReader = newReader(new FileInputStream(file));
 
         log.info("[LocalDiskFsService] new LocalDiskFsService successfully, path: {}", filePath);
     }
@@ -50,9 +53,14 @@ public class LocalDiskFsService implements FsService {
      */
     @Override
     public synchronized void writeLine(String content) throws IOException {
-        bufferedWriter.write(content);
-        bufferedWriter.newLine();
-        bufferedWriter.flush();
+        long position = writer.getFilePointer();
+        try {
+            writer.write(content.concat("\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            // 可能已经写入了一部分（比如磁盘写满），需要清除，否则会和下一行连在一起，两行都无法解析
+            writer.setLength(position);
+            throw e;
+        }
     }
 
     /**
@@ -66,11 +74,38 @@ public class LocalDiskFsService implements FsService {
     }
 
     @Override
-    public void close() {
+    public void readAllLines(Consumer<String> consumer) throws IOException {
+        // 可能耗时较长，不能阻塞写入，因此只读取开始时已经完整写入的部分
+        long size = writtenSize();
+        try (BufferedReader reader = newReader(ByteStreams.limit(new FileInputStream(file), size))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                consumer.accept(line);
+            }
+        }
+    }
+
+    private synchronized long writtenSize() throws IOException {
+        return writer.getFilePointer();
+    }
+
+    /**
+     * 固定使用 UTF-8，不能依赖系统默认编码，否则可能丢失中文
+     */
+    private static BufferedReader newReader(InputStream inputStream) {
+        // 关闭 BufferedReader 时，会一并关闭它所包装的流
+        return new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * 需要等待正在进行的写入结束，否则文件描述符可能被其他文件复用，剩余内容会写入那个文件
+     */
+    @Override
+    public synchronized void close() {
 
         CommonUtils.executeIgnoreException(() -> {
-            if (bufferedWriter != null) {
-                bufferedWriter.close();
+            if (writer != null) {
+                writer.close();
             }
         });
 

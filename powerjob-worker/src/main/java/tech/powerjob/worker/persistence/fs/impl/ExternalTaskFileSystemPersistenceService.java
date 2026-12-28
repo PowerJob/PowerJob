@@ -14,6 +14,7 @@ import tech.powerjob.worker.persistence.fs.FsService;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * 外部文件存储服务
@@ -48,6 +49,11 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
                 public String readLine() throws IOException {
                     return null;
                 }
+
+                @Override
+                public void readAllLines(Consumer<String> consumer) {
+                }
+
                 @Override
                 public void close() {
                 }
@@ -65,7 +71,7 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
             pendingFsService.writeLine(content);
             return true;
         } catch (Exception e) {
-            log.error("[ExternalTaskPersistenceService] [{}] persistPendingTask failed: {}", instanceId, tasks);
+            log.error("[ExternalTaskPersistenceService] [{}] persistPendingTask failed: {}", instanceId, tasks, e);
         }
         return false;
     }
@@ -92,20 +98,20 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
             resultFsService.writeLine(content);
             return true;
         } catch (Exception e) {
-            log.error("[ExternalTaskPersistenceService] [{}] persistPendingTask failed: {}", instanceId, tasks);
+            log.error("[ExternalTaskPersistenceService] [{}] persistFinishedTask failed: {}", instanceId, tasks, e);
         }
         return false;
     }
 
     @Override
     @SneakyThrows
-    public List<TaskDO> readFinishedTask() {
-        String finishedStr = resultFsService.readLine();
-        return str2TaskDoList(finishedStr);
+    public void readAllFinishedTask(Consumer<TaskDO> consumer) {
+        resultFsService.readAllLines(finishedStr -> str2TaskDoList(finishedStr).forEach(consumer));
     }
 
 
-    private static List<TaskDO> str2TaskDoList(String finishedStr) throws Exception {
+    @SneakyThrows
+    private static List<TaskDO> str2TaskDoList(String finishedStr) {
         if (StringUtils.isEmpty(finishedStr)) {
             return Collections.emptyList();
         }
