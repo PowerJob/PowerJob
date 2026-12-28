@@ -43,6 +43,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 负责管理 JobInstance 的运行，主要包括任务的派发（MR可能存在大量的任务）和状态的更新
@@ -78,6 +80,11 @@ public abstract class HeavyTaskTracker extends TaskTracker {
     private static final int UPDATE_CONCURRENCY = 4;
 
     protected final AtomicBoolean destroyFlag = new AtomicBoolean(false);
+
+    /**
+     * 写入任务（读锁）与销毁时的删除（写锁）互斥，写入之间不互斥。否则删除之后才写入的任务会一直留在数据库中，而重试的实例 ID 不变，会与它们冲突 GitHub#1229
+     */
+    private final ReadWriteLock saveLock = new ReentrantReadWriteLock();
 
     protected HeavyTaskTracker(ServerScheduleJobReq req, WorkerRuntime workerRuntime) {
         // 初始化成员变量
@@ -296,7 +303,7 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         });
 
         log.debug("[TaskTracker-{}] receive new tasks: {}", instanceId, newTaskList);
-        return taskPersistenceService.batchSave(newTaskList);
+        return saveTasks(newTaskList);
     }
 
     /**
@@ -383,8 +390,14 @@ public abstract class HeavyTaskTracker extends TaskTracker {
             TransportUtils.ttStopPtInstance(stopRequest, ptAddress, workerRuntime.getTransporter());
         });
 
-        // 2. 删除所有数据库数据
-        boolean dbSuccess = taskPersistenceService.deleteAllTasks(instanceId);
+        // 2. 等待正在写入的任务，然后删除所有数据库数据
+        boolean dbSuccess;
+        saveLock.writeLock().lock();
+        try {
+            dbSuccess = taskPersistenceService.deleteAllTasks(instanceId);
+        } finally {
+            saveLock.writeLock().unlock();
+        }
         if (!dbSuccess) {
             log.error("[TaskTracker-{}] delete tasks from database failed.", instanceId);
         } else {
@@ -403,6 +416,25 @@ public abstract class HeavyTaskTracker extends TaskTracker {
     }
 
     /* *************************** 对内方法区 *************************** */
+
+    /**
+     * 写入任务。实例已经结束时不再写入，视为成功
+     *
+     * @param tasks 需要写入的任务
+     * @return 是否成功
+     */
+    protected boolean saveTasks(List<TaskDO> tasks) {
+        // 只有销毁时会持有写锁，此时不需要再写入。也不能等待，删除大量任务可能需要几秒，会阻塞处理请求的线程，其他实例的请求会变慢，甚至超时
+        if (!saveLock.readLock().tryLock()) {
+            return true;
+        }
+        try {
+            // 必须在持有锁之后检查，否则检查之后、写入之前，任务可能已经被删除
+            return finished.get() || taskPersistenceService.batchSave(tasks);
+        } finally {
+            saveLock.readLock().unlock();
+        }
+    }
 
     /**
      * 派发任务到 ProcessorTracker

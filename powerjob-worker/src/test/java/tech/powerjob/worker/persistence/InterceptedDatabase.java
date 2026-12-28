@@ -32,6 +32,7 @@ public class InterceptedDatabase extends DbTaskPersistenceService {
     public final AtomicReference<Runnable> afterCounting = new AtomicReference<>();
     public final AtomicReference<Runnable> whileSaving = new AtomicReference<>();
     public final AtomicReference<Runnable> whileUpdating = new AtomicReference<>();
+    public final AtomicReference<Runnable> whileDeleting = new AtomicReference<>();
     public final AtomicReference<Runnable> whileLoadingResults = new AtomicReference<>();
     public final AtomicReference<Runnable> afterLoadingResults = new AtomicReference<>();
     public volatile boolean writable = true;
@@ -109,6 +110,12 @@ public class InterceptedDatabase extends DbTaskPersistenceService {
             return false;
         }
         return super.batchSave(tasks);
+    }
+
+    @Override
+    public boolean deleteAllTasks(Long instanceId) {
+        runOnce(whileDeleting);
+        return super.deleteAllTasks(instanceId);
     }
 
     @Override
