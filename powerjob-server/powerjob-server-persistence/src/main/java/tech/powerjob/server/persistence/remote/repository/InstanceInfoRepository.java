@@ -28,6 +28,11 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
     @Query(value = "select count(*) from InstanceInfoDO where jobId = ?1 and status in ?2")
     long countByJobIdAndStatusIn(long jobId, List<Integer> status);
 
+    /**
+     * 判断该任务在指定的触发时间，是否存在处于对应状态的实例
+     */
+    boolean existsByJobIdAndStatusInAndExpectedTriggerTime(Long jobId, List<Integer> status, Long expectedTriggerTime);
+
     List<InstanceInfoDO> findByJobIdAndStatusIn(long jobId, List<Integer> status);
 
     /**

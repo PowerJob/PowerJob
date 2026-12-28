@@ -60,6 +60,11 @@ public interface WorkflowInstanceInfoRepository extends JpaRepository<WorkflowIn
     int countByWorkflowIdAndStatusIn(Long workflowId, List<Integer> status);
 
     /**
+     * 判断该工作流在指定的触发时间，是否存在处于对应状态的实例
+     */
+    boolean existsByWorkflowIdAndStatusInAndExpectedTriggerTime(Long workflowId, List<Integer> status, Long expectedTriggerTime);
+
+    /**
      * 加载期望调度时间小于给定阈值的
      * @param appIds 应用 ID 列表
      * @param status 状态
