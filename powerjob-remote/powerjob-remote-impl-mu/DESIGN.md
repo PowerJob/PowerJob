@@ -441,15 +441,13 @@ public CompletableFuture<Channel> reconnect(Address address) {
 ### 6.2 消息超时处理
 ```java
 // Ask请求超时 (JDK8兼容方式)
-// timeoutScheduler 由 MuTransporter 持有，所有请求共用，随 MuCSInitializer 关闭；不能每次请求新建，否则线程会一直累积
-ScheduledFuture<?> timeoutFuture = timeoutScheduler.schedule(() -> {
+ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+scheduler.schedule(() -> {
     if (!future.isDone()) {
         channelManager.removePendingRequest(requestId);
         future.completeExceptionally(new TimeoutException("Request timeout"));
     }
 }, timeout, TimeUnit.SECONDS);
-// 请求完成后取消超时任务
-future.whenComplete((result, throwable) -> timeoutFuture.cancel(false));
 ```
 
 ### 6.3 异常传播

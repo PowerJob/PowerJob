@@ -1,5 +1,6 @@
 package tech.powerjob.client.service.impl;
 
+import com.google.common.collect.Maps;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
@@ -16,7 +17,6 @@ import java.security.SecureRandom;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -86,7 +86,7 @@ public class ClusterRequestServiceOkHttp3Impl extends AppAuthClusterRequestServi
 
             Headers respHeaders = response.headers();
             Set<String> headerNames = respHeaders.names();
-            Map<String, String> respHeaderMap = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            Map<String, String> respHeaderMap = Maps.newHashMap();
             headerNames.forEach(hdKey -> respHeaderMap.put(hdKey, respHeaders.get(hdKey)));
 
             httpResponse.setHeaders(respHeaderMap);

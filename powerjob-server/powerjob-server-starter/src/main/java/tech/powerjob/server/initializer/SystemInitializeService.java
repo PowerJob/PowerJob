@@ -12,6 +12,7 @@ public interface SystemInitializeService {
     String GOAL_INIT_ADMIN = "goal_init_admin";
     String GOAL_INIT_NAMESPACE = "goal_init_namespace";
     String GOAL_INIT_TEST_ENV = "goal_init_test_env";
+    String GOAL_INIT_DEFAULT_APP = "goal_init_default_app";
 
     /**
      * 初始化超级管理员
@@ -27,4 +28,9 @@ public interface SystemInitializeService {
      * 初始化试用环境
      */
     void initTrialEnv();
+
+    /**
+     * 初始化默认应用 (powerjob-worker-defualt)
+     */
+    void initDefaultApp();
 }

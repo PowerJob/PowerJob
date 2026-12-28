@@ -5,23 +5,15 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
     <modelVersion>4.0.0</modelVersion>
-
     <artifactId>powerjob-worker-samples</artifactId>
     <name>powerjob-worker-samples</name>
-    <version>5.1.7</version>
-
     <properties>
         <springboot.version>2.7.18</springboot.version>
-        <powerjob.worker.starter.version>5.1.7</powerjob.worker.starter.version>
-        <fastjson.version>1.2.84</fastjson.version>
-        <powerjob.official.processors.version>5.1.7</powerjob.official.processors.version>
-
         <!-- 部署时跳过该module -->
         <maven.deploy.skip>true</maven.deploy.skip>
-        <powerjob-client.version>5.1.7</powerjob-client.version>
     </properties>
 
     <dependencies>
@@ -47,7 +39,7 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-worker-spring-boot-starter</artifactId>
-            <version>${powerjob.worker.starter.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <!-- https://mvnrepository.com/artifact/com.alibaba/fastjson -->
         <dependency>
@@ -58,13 +50,13 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-official-processors</artifactId>
-            <version>${powerjob.official.processors.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-client</artifactId>
-            <version>${powerjob-client.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- 高版本 JDK 移除了 JavaEE 的包，需要手动引入 -->
@@ -96,12 +88,25 @@
                 </executions>
             </plugin>
             <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-deploy-plugin</artifactId>
-                <configuration>
-                    <skip>true</skip>
-                </configuration>
-            </plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-assembly-plugin</artifactId>
+				<version>3.2.0</version>
+				<configuration>
+					<appendAssemblyId>false</appendAssemblyId>
+					<descriptors>
+						<descriptor>assembly.xml</descriptor>
+					</descriptors>
+				</configuration>
+				<executions>
+					<execution>
+						<id>make-assembly</id>
+						<phase>package</phase>
+						<goals>
+							<goal>single</goal>
+						</goals>
+					</execution>
+				</executions>
+			</plugin>
         </plugins>
     </build>
 

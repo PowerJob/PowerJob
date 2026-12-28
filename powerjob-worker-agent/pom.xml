@@ -5,25 +5,22 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
 
     <modelVersion>4.0.0</modelVersion>
     <artifactId>powerjob-worker-agent</artifactId>
     <name>powerjob-worker-agent</name>
-    <version>5.1.7</version>
     <packaging>jar</packaging>
 
 
     <properties>
-        <powerjob.worker.version>5.1.7</powerjob.worker.version>
-        <logback.version>1.2.13</logback.version>
         <picocli.version>4.3.2</picocli.version>
         <spring.version>5.3.31</spring.version>
 
         <spring.boot.version>2.3.4.RELEASE</spring.boot.version>
 
-        <powerjob.official.processors.version>5.1.7</powerjob.official.processors.version>
+        <powerjob.official.processors.version>5.1.2</powerjob.official.processors.version>
 
         <!-- dependency for dynamic sql processor -->
         <mysql.version>8.0.28</mysql.version>
@@ -38,13 +35,13 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-worker</artifactId>
-            <version>${powerjob.worker.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-official-processors</artifactId>
-            <version>${powerjob.official.processors.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- java cli 工具 -->
@@ -128,6 +125,22 @@
                     </execution>
                 </executions>
             </plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-toolchains-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-source-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-jar-plugin</artifactId>
+			</plugin>
         </plugins>
     </build>
 

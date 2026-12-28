@@ -272,7 +272,10 @@ public class MySqlSeriesDfsService extends AbstractDFsService {
 
     void initDatabase(MySQLProperty property) {
 
-        log.info("[MySqlSeriesDfsService] initializing datasource");
+        log.info("[MySqlSeriesDfsService] init datasource by config: {}", property);
+
+        // Ensure the target database exists before creating the connection pool.
+        ensureMysqlDatabaseExists(property.url, property.username, property.password, property.driver);
 
         HikariConfig config = new HikariConfig();
 
@@ -288,6 +291,44 @@ public class MySqlSeriesDfsService extends AbstractDFsService {
         config.setMaximumPoolSize(32);
 
         dataSource = new HikariDataSource(config);
+    }
+
+    /**
+     * Connect to the MySQL server without a database name and issue
+     * {@code CREATE DATABASE IF NOT EXISTS} so the target database is guaranteed
+     * to exist before the connection pool is initialised.
+     */
+    private static void ensureMysqlDatabaseExists(String jdbcUrl, String username, String password, String driver) {
+        if (jdbcUrl == null || jdbcUrl.isEmpty()) {
+            return;
+        }
+        try {
+            if (driver != null && !driver.isEmpty()) {
+                Class.forName(driver);
+            }
+            // Split off query parameters
+            int qIdx = jdbcUrl.indexOf('?');
+            String urlPart = qIdx >= 0 ? jdbcUrl.substring(0, qIdx) : jdbcUrl;
+            String params  = qIdx >= 0 ? jdbcUrl.substring(qIdx + 1) : "";
+
+            // jdbc:mysql://host:port/dbname  →  extract dbname and server URL without it
+            int lastSlash = urlPart.lastIndexOf('/');
+            if (lastSlash < 0 || lastSlash == urlPart.length() - 1) {
+                return;
+            }
+            String dbName    = urlPart.substring(lastSlash + 1);
+            String serverUrl = urlPart.substring(0, lastSlash + 1) + (params.isEmpty() ? "" : "?" + params);
+
+            try (Connection conn = DriverManager.getConnection(serverUrl, username, password);
+                 Statement s = conn.createStatement()) {
+                s.executeUpdate(String.format(
+                        "CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci",
+                        dbName));
+                log.info("[MySqlSeriesDfsService] Ensured MySQL database '{}' exists", dbName);
+            }
+        } catch (Exception e) {
+            log.warn("[MySqlSeriesDfsService] Auto-create MySQL database failed, will try to connect anyway: {}", e.getMessage());
+        }
     }
 
     void initTable(MySQLProperty property) throws Exception {

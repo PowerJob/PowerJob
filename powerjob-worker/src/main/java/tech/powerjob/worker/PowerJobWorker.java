@@ -81,7 +81,9 @@ public class PowerJobWorker {
 
             // 在发第一个请求之前，完成真正 IP 的解析
             int localBindPort = config.getPort();
-            String localBindIp = WorkerNetUtils.parseLocalBindIp(localBindPort, config.getServerAddress());
+//            String localBindIp = WorkerNetUtils.parseLocalBindIp(localBindPort, config.getServerAddress());
+            String localBindIp = WorkerNetUtils.getLocalHost();
+            System.out.println("[PowerJobWorker] localBindIp : " + localBindIp);
 
             // 校验 appName
             WorkerAppInfo appInfo = serverDiscoveryService.assertApp();

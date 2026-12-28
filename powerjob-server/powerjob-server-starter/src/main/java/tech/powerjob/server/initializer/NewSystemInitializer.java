@@ -40,11 +40,42 @@ public class NewSystemInitializer implements CommandLineRunner {
 
     @Override
     public void run(String... args) throws Exception {
-        clusterInit(SystemInitializeService.GOAL_INIT_LOCK, V -> {
+        // 仅使用集群锁保证多节点场景下初始化序列串行执行（满足步骤间依赖，如 default_app 依赖 namespace），
+        // 不再依赖 goal_init_system 这个“总标记”来决定是否跳过初始化。
+        // 【历史问题】旧实现将整个初始化块包在 clusterInit(GOAL_INIT_LOCK) 中，一旦 sundry 表写入 goal_init_system，
+        // 后续版本新增的初始化步骤（如 GOAL_INIT_DEFAULT_APP）在老环境中会被整体跳过，导致 default_app 永远不会执行、app_info 无初始化数据。
+        // 各步骤自身的幂等性由各自的 sundry 标记（goal_init_xxx）保证，新增步骤只要 sundry 中无对应标记即可正常执行。
+        clusterInitInLock(SystemInitializeService.GOAL_INIT_LOCK, () -> {
             clusterInit(SystemInitializeService.GOAL_INIT_ADMIN, Void -> systemInitializeService.initAdmin());
             clusterInit(SystemInitializeService.GOAL_INIT_NAMESPACE, Void -> systemInitializeService.initNamespace());
+            clusterInit(SystemInitializeService.GOAL_INIT_DEFAULT_APP, Void -> systemInitializeService.initDefaultApp());
             clusterInit(SystemInitializeService.GOAL_INIT_TEST_ENV, Void -> systemInitializeService.initTrialEnv());
         });
+    }
+
+    /**
+     * 在集群锁保护下执行初始化序列（不写入/校验总标记，避免后续新增步骤被永久跳过）。
+     * 通过自旋获取集群锁，保证同一时刻仅有一个节点执行完整初始化序列，从而满足步骤间依赖关系。
+     *
+     * @param name     锁标识
+     * @param initFunc 初始化序列
+     */
+    private void clusterInitInLock(String name, Runnable initFunc) {
+        String lockName = LOCK_PREFIX.concat(name);
+        boolean locked = false;
+        try {
+            // 自旋获取集群锁；锁具备超时释放能力（MAX_LOCK_TIME），不会因节点异常而死锁
+            while (!(locked = lockService.tryLock(lockName, MAX_LOCK_TIME))) {
+                log.info("[NewSystemInitializer] waiting for cluster lock[{}] to run the initialize sequence", lockName);
+                CommonUtils.easySleep(277);
+            }
+            log.info("[NewSystemInitializer] acquire cluster lock[{}] successfully, start the initialize sequence", lockName);
+            initFunc.run();
+        } finally {
+            if (locked) {
+                lockService.unlock(lockName);
+            }
+        }
     }
 
     private void clusterInit(String name, Consumer<Void> initFunc) {

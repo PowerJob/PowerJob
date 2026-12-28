@@ -19,10 +19,6 @@ public class WorkflowContextUtils {
 
     public static boolean isExceededLengthLimit(Map<String, String> appendedWfContext, int maxLength) {
 
-        if (appendedWfContext == null) {
-            return false;
-        }
-
         String jsonString = JsonUtils.toJSONString(appendedWfContext);
         if (jsonString == null) {
             // impossible

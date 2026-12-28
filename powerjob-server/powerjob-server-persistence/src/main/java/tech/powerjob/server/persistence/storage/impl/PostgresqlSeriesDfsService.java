@@ -328,6 +328,9 @@ public class PostgresqlSeriesDfsService extends AbstractDFsService {
 
         log.info("[PostgresqlSeriesDfsService] init datasource by config: {}", property);
 
+        // Ensure the target database exists before creating the connection pool.
+        ensurePgDatabaseExists(property.url, property.username, property.password, property.driver);
+
         HikariConfig config = new HikariConfig();
 
         config.setDriverClassName(StringUtils.isEmpty(property.driver) ? "org.postgresql.Driver" : property.driver);
@@ -342,6 +345,66 @@ public class PostgresqlSeriesDfsService extends AbstractDFsService {
         config.setMaximumPoolSize(32);
 
         dataSource = new HikariDataSource(config);
+    }
+
+    /**
+     * Connect to a PostgreSQL/KingBase8 maintenance database and create the target
+     * database if it does not yet exist.
+     * Tries several well-known maintenance databases in order:
+     * postgres, TEST, SYSTEM, template1.
+     */
+    private static void ensurePgDatabaseExists(String jdbcUrl, String username, String password, String driver) {
+        if (jdbcUrl == null || jdbcUrl.isEmpty()) {
+            return;
+        }
+        try {
+            if (driver != null && !driver.isEmpty()) {
+                Class.forName(driver);
+            }
+            // Split off query parameters
+            int qIdx = jdbcUrl.indexOf('?');
+            String urlPart = qIdx >= 0 ? jdbcUrl.substring(0, qIdx) : jdbcUrl;
+            String params  = qIdx >= 0 ? jdbcUrl.substring(qIdx + 1) : "";
+
+            // jdbc:postgresql://host:port/dbname  or  jdbc:kingbase8://host:port/dbname
+            int lastSlash = urlPart.lastIndexOf('/');
+            if (lastSlash < 0 || lastSlash == urlPart.length() - 1) {
+                return;
+            }
+            String dbName  = urlPart.substring(lastSlash + 1);
+            String baseUrl = urlPart.substring(0, lastSlash + 1);
+            String queryPart = params.isEmpty() ? "" : "?" + params;
+
+            // Maintenance databases to try in order (skip one that matches the target)
+            String[] candidates = {"postgres", "TEST", "SYSTEM", "template1"};
+            for (String candidate : candidates) {
+                if (candidate.equalsIgnoreCase(dbName)) {
+                    continue;
+                }
+                String serverUrl = baseUrl + candidate + queryPart;
+                try (Connection conn = DriverManager.getConnection(serverUrl, username, password)) {
+                    try (Statement s = conn.createStatement();
+                         ResultSet rs = s.executeQuery(
+                                 "SELECT 1 FROM pg_database WHERE datname = '" + dbName.toLowerCase() + "'")) {
+                        if (!rs.next()) {
+                            try (Statement cs = conn.createStatement()) {
+                                cs.executeUpdate(String.format("CREATE DATABASE \"%s\"", dbName));
+                                log.info("[PostgresqlSeriesDfsService] Database '{}' created successfully", dbName);
+                            }
+                        } else {
+                            log.debug("[PostgresqlSeriesDfsService] Database '{}' already exists", dbName);
+                        }
+                    }
+                    return; // done
+                } catch (Exception e) {
+                    log.debug("[PostgresqlSeriesDfsService] Maintenance connect via '{}' failed, trying next: {}",
+                            candidate, e.getMessage());
+                }
+            }
+            log.warn("[PostgresqlSeriesDfsService] Could not connect to any maintenance database to ensure '{}' exists, will try to connect anyway", dbName);
+        } catch (Exception e) {
+            log.warn("[PostgresqlSeriesDfsService] Auto-create database failed, will try to connect anyway: {}", e.getMessage());
+        }
     }
 
     void initTable(PostgresqlProperty property) throws Exception {

@@ -23,7 +23,6 @@ import tech.powerjob.server.core.lock.UseCacheLock;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
-import tech.powerjob.server.remote.server.election.AppOwnershipService;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.transporter.impl.ServerURLFactory;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
@@ -59,8 +58,6 @@ public class DispatchService {
     private final InstanceMetadataService instanceMetadataService;
 
     private final InstanceInfoRepository instanceInfoRepository;
-
-    private final AppOwnershipService appOwnershipService;
 
     private final TaskTrackerSelectorService taskTrackerSelectorService;
 
@@ -144,7 +141,8 @@ public class DispatchService {
             if (runningInstanceCount >= maxInstanceNum) {
                 String result = String.format(SystemInstanceResult.TOO_MANY_INSTANCES, runningInstanceCount, maxInstanceNum);
                 log.warn("[Dispatcher-{}|{}] cancel dispatch job due to too much instance is running ({} > {}).", jobId, instanceId, runningInstanceCount, maxInstanceNum);
-                failDispatch(instanceInfo, result, current);
+                instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, result, now);
+                instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, result);
                 return;
             }
         }
@@ -153,15 +151,10 @@ public class DispatchService {
         List<WorkerInfo> suitableWorkers = workerClusterQueryService.geAvailableWorkers(jobInfo);
 
         if (CollectionUtils.isEmpty(suitableWorkers)) {
-            // 仅在此处校验归属权：旧 server 只要还有可用的 worker，派发就依旧有效（worker 会向新的 server 上报），但不能断定没有可用 worker
-            // 必须在读取 worker 列表之后校验，否则校验通过后才发生的切换仍会被误判
-            if (!appOwnershipService.isStableOwner(jobInfo.getAppId(), current)) {
-                // 保持等待派发状态，由归属 server 恢复
-                log.warn("[Dispatcher-{}|{}] cancel to dispatch job due to no worker has reported to this server, which is not the stable owner of app({}), keep the instance waiting for dispatch", jobId, instanceId, jobInfo.getAppId());
-                return;
-            }
             log.warn("[Dispatcher-{}|{}] cancel dispatch job due to no worker available", jobId, instanceId);
-            failDispatch(instanceInfo, SystemInstanceResult.NO_WORKER_AVAILABLE, current);
+            instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, SystemInstanceResult.NO_WORKER_AVAILABLE, now);
+
+            instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, SystemInstanceResult.NO_WORKER_AVAILABLE);
             return;
         }
         // 判断是否超载，在所有可用 worker 超载的情况下直接跳过当前任务
@@ -176,49 +169,18 @@ public class DispatchService {
         // 构造任务调度请求
         ServerScheduleJobReq req = constructServerScheduleJobReq(jobInfo, instanceInfo, workerIpList);
 
+        // 发送请求（不可靠，需要一个后台线程定期轮询状态）
         WorkerInfo taskTracker = taskTrackerSelectorService.select(jobInfo, instanceInfo, suitableWorkers);
         String taskTrackerAddress = taskTracker.getAddress();
 
-        // 先修改状态再发送请求：修改失败则不发送，等待重新派发，不会重复执行；修改后请求没有送达，则在等待接收超时后重新派发，不会漏执行
-        int updated;
-        try {
-            updated = instanceInfoRepository.update4TriggerSucceed(instanceId, WAITING_WORKER_RECEIVE.getV(), current, taskTrackerAddress, now, instanceInfo.getStatus());
-        } catch (Exception e) {
-            // 时间轮不会打印异常
-            log.error("[Dispatcher-{}|{}] cancel dispatch due to failed to update the status, InstanceStatusCheckService will dispatch it later: {}", jobId, instanceId, e.toString());
-            throw e;
-        }
-        if (updated == 0) {
-            log.warn("[Dispatcher-{}|{}] cancel dispatch due to instance has been dispatched or canceled in the meantime", jobId, instanceId);
-            return;
-        }
+        URL workerUrl = ServerURLFactory.dispatchJob2Worker(taskTrackerAddress);
+        transportService.tell(taskTracker.getProtocol(), workerUrl, req);
+        log.info("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] successfully: {}.", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, req);
+
+        // 修改状态
+        instanceInfoRepository.update4TriggerSucceed(instanceId, WAITING_WORKER_RECEIVE.getV(), current, taskTrackerAddress, now, instanceInfo.getStatus());
         // 装载缓存
         instanceMetadataService.loadJobInfo(instanceId, jobInfo);
-
-        // 发送请求（不可靠，需要一个后台线程定期轮询状态）
-        URL workerUrl = ServerURLFactory.dispatchJob2Worker(taskTrackerAddress);
-        try {
-            transportService.tell(taskTracker.getProtocol(), workerUrl, req);
-        } catch (Exception e) {
-            log.error("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] failed: {}", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, e.toString());
-            // 请求没有发出，直接恢复为等待派发，无需等到接收超时
-            redispatchAsync(instanceId, WAITING_WORKER_RECEIVE.getV());
-            throw e;
-        }
-        log.info("[Dispatcher-{}|{}] send schedule request to TaskTracker[protocol:{},address:{}] successfully: {}.", jobId, instanceId, taskTracker.getProtocol(), taskTrackerAddress, req);
-    }
-
-    /**
-     * 派发失败，仅当实例仍处于等待派发状态时生效，避免覆盖派发期间的状态变更（比如用户取消、停止，或已由其他 server 派发）
-     */
-    private void failDispatch(InstanceInfoDO instanceInfo, String result, long current) {
-        Long instanceId = instanceInfo.getInstanceId();
-        int updated = instanceInfoRepository.update4TriggerFailed(instanceId, FAILED.getV(), current, current, RemoteConstant.EMPTY_ADDRESS, result, new Date(current), instanceInfo.getStatus());
-        if (updated == 0) {
-            log.warn("[Dispatcher-{}|{}] instance status has been changed during dispatch, ignore the failure: {}", instanceInfo.getJobId(), instanceId, result);
-            return;
-        }
-        instanceManager.processFinishedInstance(instanceId, instanceInfo.getWfInstanceId(), FAILED, result);
     }
 
     private List<WorkerInfo> filterOverloadWorker(List<WorkerInfo> suitableWorkers) {

@@ -6,7 +6,6 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.info.BuildProperties;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import tech.powerjob.common.exception.PowerJobException;
@@ -37,8 +36,6 @@ public class ServerInfoServiceImpl implements ServerInfoService {
 
     private final ServerInfoRepository serverInfoRepository;
 
-    private final ApplicationEventPublisher eventPublisher;
-
     private static final long MAX_SERVER_CLUSTER_SIZE = 10000;
 
     private static final String SERVER_INIT_LOCK = "server_init_lock";
@@ -46,7 +43,7 @@ public class ServerInfoServiceImpl implements ServerInfoService {
 
 
     @Autowired
-    public ServerInfoServiceImpl(LockService lockService, ServerInfoRepository serverInfoRepository, ApplicationEventPublisher eventPublisher) {
+    public ServerInfoServiceImpl(LockService lockService, ServerInfoRepository serverInfoRepository) {
 
         this.serverInfo = new ServerInfo();
 
@@ -54,7 +51,6 @@ public class ServerInfoServiceImpl implements ServerInfoService {
         serverInfo.setIp(ip);
         serverInfo.setBornTime(System.currentTimeMillis());
         this.serverInfoRepository = serverInfoRepository;
-        this.eventPublisher = eventPublisher;
 
         Stopwatch sw = Stopwatch.createStarted();
 
@@ -64,7 +60,8 @@ public class ServerInfoServiceImpl implements ServerInfoService {
         }
 
         try {
-
+        	log.info("[ServerInfoService] IPv6 address: {}", NetUtils.getLocalHost(true));
+        	log.info("[ServerInfoService] IPv4 address: {}", ip);
             // register server then get server_id
             ServerInfoDO server = serverInfoRepository.findByIp(ip);
             if (server == null) {
@@ -89,13 +86,12 @@ public class ServerInfoServiceImpl implements ServerInfoService {
             lockService.unlock(SERVER_INIT_LOCK);
         }
 
-        log.info("[ServerInfoService] ip:{}, id:{}, cost:{}", ip, serverInfo.getId(), sw);
+        log.info("[ServerInfoService] IP:{}, ID:{}, use time:{}", ip, serverInfo.getId(), sw);
     }
 
     @Scheduled(fixedRate = 15000, initialDelay = 15000)
     public void heartbeat() {
         serverInfoRepository.updateGmtModifiedByIp(serverInfo.getIp(), new Date());
-        eventPublisher.publishEvent(new ServerHeartbeatEvent(System.currentTimeMillis()));
     }
 
 

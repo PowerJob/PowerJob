@@ -71,7 +71,10 @@ public class AppWebServiceImpl implements AppWebService {
             appInfoDO = new AppInfoDO();
             appInfoDO.setGmtCreate(new Date());
             appInfoDO.setCreator(LoginUserHolder.getUserId());
-
+            if(req.getComponentUserRoleInfo()!=null&&req.getComponentUserRoleInfo().getAdmin()!=null&&req.getComponentUserRoleInfo().getAdmin().size()>0){
+				// 新建应用时，默认授权给创建者
+            	appInfoDO.setCreator(req.getComponentUserRoleInfo().getAdmin().get(0));
+            }
         } else {
             appInfoDO = appInfoService.findById(id, false).orElseThrow(() -> new IllegalArgumentException("can't find appInfo by id:" + id));
 

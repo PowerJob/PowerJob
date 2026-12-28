@@ -5,21 +5,15 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
 
     <modelVersion>4.0.0</modelVersion>
     <artifactId>powerjob-client</artifactId>
     <name>powerjob-client</name>
-    <version>5.1.7</version>
     <packaging>jar</packaging>
 
     <properties>
-        <junit.version>5.9.1</junit.version>
-        <logback.version>1.2.13</logback.version>
-        <fastjson.version>1.2.84</fastjson.version>
-        <powerjob.common.version>5.1.7</powerjob.common.version>
-
         <mvn.shade.plugin.version>3.2.4</mvn.shade.plugin.version>
     </properties>
 
@@ -36,19 +30,13 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-common</artifactId>
-            <version>${powerjob.common.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- Junit tests -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>
-            <version>${junit.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.junit.jupiter</groupId>
-            <artifactId>junit-jupiter-engine</artifactId>
             <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
@@ -104,7 +92,22 @@
                 </executions>
             </plugin>
             -->
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-toolchains-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-source-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-jar-plugin</artifactId>
+			</plugin>
         </plugins>
     </build>
-
 </project>

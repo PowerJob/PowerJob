@@ -255,10 +255,6 @@ public class CommonTaskTracker extends HeavyTaskTracker {
 
             // 4. 执行完毕，报告服务器
             if (finished.get()) {
-                // 检查期间已经被销毁（比如用户停止），不需要上报
-                if (destroyFlag.get()) {
-                    return;
-                }
                 req.setResult(result);
                 // 上报追加的工作流上下文信息
                 req.setAppendedWfContext(appendedWfContext);

@@ -5,15 +5,12 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
-
     <modelVersion>4.0.0</modelVersion>
     <artifactId>powerjob-server</artifactId>
     <name>powerjob-server</name>
-    <version>5.1.7</version>
     <packaging>pom</packaging>
-
     <modules>
         <module>powerjob-server-common</module>
         <module>powerjob-server-remote</module>
@@ -38,12 +35,14 @@
         <postgresql.version>42.6.0</postgresql.version>
         <h2.db.version>2.2.224</h2.db.version>
         <mongodb-driver-sync.version>4.10.2</mongodb-driver-sync.version>
+        <dameng-connector-java.version>8.1.3.140</dameng-connector-java.version>
+		<kingbase-connector-java.version>9.0.1</kingbase-connector-java.version>
+		<taos-connector-java.version>3.7.5</taos-connector-java.version>
 
         <zip4j.version>2.11.2</zip4j.version>
         <jgit.version>5.13.2.202306221912-r</jgit.version>
         <mvn.invoker.version>3.0.1</mvn.invoker.version>
         <commons.net.version>3.9.0</commons.net.version>
-        <fastjson.version>1.2.84</fastjson.version>
         <dingding.version>1.0.1</dingding.version>
 
         <!-- skip this module when deploying. -->
@@ -51,11 +50,6 @@
 
         <groovy.version>3.0.10</groovy.version>
         <cron-utils.version>9.2.1</cron-utils.version>
-
-        <powerjob-common.version>5.1.7</powerjob-common.version>
-        <powerjob-remote-impl-http.version>5.1.7</powerjob-remote-impl-http.version>
-        <powerjob-remote-impl-akka.version>5.1.7</powerjob-remote-impl-akka.version>
-        <powerjob-remote-impl-mu.version>5.1.7</powerjob-remote-impl-mu.version>
         <springdoc-openapi-ui.version>1.6.14</springdoc-openapi-ui.version>
         <aliyun-sdk-oss.version>3.17.1</aliyun-sdk-oss.version>
         <aws-java-sdk-s3.version>1.12.665</aws-java-sdk-s3.version>
@@ -67,53 +61,53 @@
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-common</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-monitor</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-extension</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-remote</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-persistence</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-core</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-migrate</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-auth</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-server-starter</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
 
             <dependency>
                 <groupId>tech.powerjob</groupId>
                 <artifactId>powerjob-client</artifactId>
-                <version>${project.version}</version>
+                <version>${powerjob.version}</version>
             </dependency>
 
             <!-- 存储扩展-MongoDB，未使用可移除 -->
@@ -151,22 +145,22 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-common</artifactId>
-            <version>${powerjob-common.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-http</artifactId>
-            <version>${powerjob-remote-impl-http.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-akka</artifactId>
-            <version>${powerjob-remote-impl-akka.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-mu</artifactId>
-            <version>${powerjob-remote-impl-mu.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- mysql -->
@@ -210,6 +204,18 @@
             <artifactId>h2</artifactId>
             <version>${h2.db.version}</version>
         </dependency>
+		<dependency>
+			<groupId>com.dameng</groupId>
+			<artifactId>DmJdbcDriver18</artifactId>
+			<version>${dameng-connector-java.version}</version><!--$NO-MVN-MAN-VER$-->
+			<optional>true</optional>
+		</dependency>
+		<dependency>
+			<groupId>cn.com.kingbase</groupId>
+			<artifactId>kingbase8</artifactId>
+			<version>${kingbase-connector-java.version}</version><!--$NO-MVN-MAN-VER$-->
+			<optional>true</optional>
+		</dependency>
 
         <!-- SpringBoot -->
         <dependency>
@@ -342,6 +348,111 @@
                 </configuration>
             </plugin>
         </plugins>
+        <pluginManagement>
+			<plugins>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-compiler-plugin</artifactId>
+					<version>${maven-compiler-plugin.version}</version>
+					<configuration>
+						<source>${java.version}</source>
+						<target>${java.version}</target>
+						<encoding>${java.encoding}</encoding>
+					</configuration>
+				</plugin>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-source-plugin</artifactId>
+					<version>${maven-source-plugin.version}</version>
+					<executions>
+						<execution>
+							<id>attach-source</id>
+							<phase>package</phase>
+							<goals>
+								<goal>jar</goal>
+							</goals>
+						</execution>
+					</executions>
+				</plugin>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-dependency-plugin</artifactId>
+					<version>${maven-dependency-plugin.version}</version>
+					<configuration>
+						<outputDirectory>${project.build.directory}/lib</outputDirectory>
+						<includeScope>runtime</includeScope>
+						<excludeArtifactIds>spring-boot-starter-logging</excludeArtifactIds>
+					</configuration>
+					<executions>
+						<execution>
+							<phase>package</phase>
+							<goals>
+								<goal>copy-dependencies</goal>
+							</goals>
+						</execution>
+					</executions>
+				</plugin>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-jar-plugin</artifactId>
+					<version>${maven-jar-plugin.version}</version>
+					<configuration>
+						<archive>
+							<manifest>
+								<addDefaultImplementationEntries>true</addDefaultImplementationEntries>
+							</manifest>
+							<manifestEntries>
+								<Build-OS>${os.name}</Build-OS>
+								<Build-JDK>${java.version}</Build-JDK>
+								<Build-Date>${maven.build.timestamp}</Build-Date>
+								<!--
+								<Implementation-Version>${project.version}</Implementation-Version> -->
+							</manifestEntries>
+						</archive>
+					</configuration>
+				</plugin>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-assembly-plugin</artifactId>
+					<version>${maven-assembly-plugin.version}</version>
+					<configuration>
+						<appendAssemblyId>false</appendAssemblyId>
+						<descriptors>
+							<descriptor>assembly.xml</descriptor>
+						</descriptors>
+					</configuration>
+					<executions>
+						<execution>
+							<id>make-assembly</id>
+							<phase>package</phase>
+							<goals>
+								<goal>single</goal>
+							</goals>
+						</execution>
+					</executions>
+				</plugin>
+				<plugin>
+					<groupId>org.apache.maven.plugins</groupId>
+					<artifactId>maven-toolchains-plugin</artifactId>
+					<version>${maven-toolchains-plugin.version}</version>
+					<executions>
+						<execution>
+							<goals>
+								<goal>toolchain</goal>
+							</goals>
+						</execution>
+					</executions>
+					<configuration>
+						<toolchains>
+							<jdk>
+								<version>${java.version}</version>
+								<vendor>openjdk</vendor>
+							</jdk>
+						</toolchains>
+					</configuration>
+				</plugin>
+			</plugins>
+		</pluginManagement>
     </build>
 
 </project>

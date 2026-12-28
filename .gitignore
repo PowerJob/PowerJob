@@ -1,8 +1,8 @@
 HELP.md
-target/
-!.mvn/wrapper/maven-wrapper.jar
-!**/src/main/**
-!**/src/test/**
+target
+*/target
+*/*/target
+.temp*
 
 ### STS ###
 .apt_generated
@@ -12,7 +12,11 @@ target/
 .settings
 .springBeans
 .sts4-cache
-
+### eclipse ###
+logs
+.settings
+.classpath
+.project
 ### IntelliJ IDEA ###
 .idea
 *.iws
@@ -25,25 +29,35 @@ target/
 /dist/
 /nbdist/
 /.nb-gradle/
-build/
+/build/
 
-### VS Code ###
-.vscode/
-
-### others ###
-*.jar
-*.log
-*/.DS_Store
+### Visual Studio Code ###
 .DS_Store
+node_modules
+dist
 
-.phd
-.txt
-.trc
-*/.phd
-*/.txt
-*/.trc
-powerjob-data/
+package-lock.json
 
-powerjob-server/powerjob-server-starter/src/main/resources/application-dev.properties
-.claude/**
-CLAUDE.md
+tests/e2e/videos/
+tests/e2e/screenshots/
+
+# local env files
+.env.local
+.env.*.local
+
+# Log files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor directories and files
+.idea
+.vscode
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw*
+
+build/env.js

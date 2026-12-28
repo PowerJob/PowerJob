@@ -7,7 +7,6 @@ import javax.servlet.*;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletRequestWrapper;
 import java.io.*;
-import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -36,16 +35,14 @@ public class CachingRequestBodyFilter implements Filter {
     public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
             throws IOException, ServletException {
         if (request instanceof HttpServletRequest) {
-            HttpServletRequest httpRequest = (HttpServletRequest) request;
-            String uri = httpRequest.getRequestURI().substring(httpRequest.getContextPath().length());
+            String uri = ((HttpServletRequest) request).getRequestURI();
             // 忽略 jar 上传等处理路径
             if (IGNORE_URIS.contains(uri)) {
                 chain.doFilter(request, response);
                 return;
             }
             String contentType = request.getContentType();
-            String mediaType = contentType == null ? null : contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-            if (mediaType != null && !IGNORE_CONTENT_TYPES.contains(mediaType)) {
+            if (contentType != null && !IGNORE_CONTENT_TYPES.contains(contentType)) {
                 CustomHttpServletRequestWrapper wrappedRequest = new CustomHttpServletRequestWrapper((HttpServletRequest) request);
                 chain.doFilter(wrappedRequest, response);
                 return;
