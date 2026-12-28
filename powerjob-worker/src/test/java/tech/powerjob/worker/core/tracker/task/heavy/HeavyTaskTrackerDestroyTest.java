@@ -21,14 +21,17 @@ import tech.powerjob.worker.common.constants.StoreStrategy;
 import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.core.tracker.manager.HeavyTaskTrackerManager;
 import tech.powerjob.worker.persistence.InterceptedDatabase;
+import tech.powerjob.worker.persistence.TaskDO;
 import tech.powerjob.worker.pojo.request.TaskTrackerStartTaskReq;
 import tech.powerjob.worker.pojo.request.TaskTrackerStopInstanceReq;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -67,6 +70,8 @@ class HeavyTaskTrackerDestroyTest {
     @AfterEach
     void tearDown() {
         Optional.ofNullable(HeavyTaskTrackerManager.getTaskTracker(INSTANCE_ID)).ifPresent(HeavyTaskTracker::stopTask);
+        // It's still there if stopping has failed.
+        HeavyTaskTrackerManager.removeTaskTracker(INSTANCE_ID);
     }
 
     @Test
@@ -152,11 +157,98 @@ class HeavyTaskTrackerDestroyTest {
     }
 
     @Test
+    void subTasksAreNotLeftBehindIfTheTaskIsStoppedWhileTheyAreSaved() throws Exception {
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        CompletableFuture<Void> stopped = stopDuringNextSave();
+
+        tracker.join().submitTask(tasks(INSTANCE_ID, 100));
+        stopped.get(5, TimeUnit.SECONDS);
+        assertDestroyed();
+
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        assertTrue(HeavyTaskTrackerManager.getTaskTracker(INSTANCE_ID).submitTask(tasks(INSTANCE_ID, 100)), "the sub tasks of a retry have the same IDs");
+    }
+
+    @Test
+    void subTasksAreNotSavedIfTheTaskIsStoppedJustBefore() throws Exception {
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        Field saveLock = HeavyTaskTracker.class.getDeclaredField("saveLock");
+        saveLock.setAccessible(true);
+        // At this point, submitTask has already checked that the task hasn't ended.
+        saveLock.set(tracker.join(), new ReentrantReadWriteLock() {
+            @Override
+            public ReadLock readLock() {
+                stop();
+                return super.readLock();
+            }
+        });
+
+        tracker.join().submitTask(tasks(INSTANCE_ID, 100));
+
+        assertDestroyed();
+    }
+
+    /**
+     * Deleting many tasks takes seconds. If requests which have passed the check in submitTask waited for it, those of other tasks would be delayed, and could time out.
+     */
+    @Test
+    void subTasksAreIgnoredWhileTheOthersAreBeingDeleted() throws Exception {
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        database.whileDeleting.set(() -> assertTrue(assertTimeoutPreemptively(Duration.ofSeconds(5), () -> tracker.join().saveTasks(tasks(INSTANCE_ID, 100)))));
+
+        stop();
+
+        assertDestroyed();
+    }
+
+    /**
+     * Otherwise its tasks would be deleted as well.
+     */
+    @Test
+    void retryIsNotCreatedBeforeEverythingHasBeenDeleted() throws Exception {
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        database.whileDeleting.set(() -> {
+            start(ExecuteType.MAP, TimeExpressionType.API, null);
+            assertSame(tracker.join(), HeavyTaskTrackerManager.getTaskTracker(INSTANCE_ID));
+        });
+
+        stop();
+
+        assertDestroyed();
+    }
+
+    @Test
+    void subTasksCanBeSavedAtTheSameTime() {
+        List<TaskDO> subTasks = tasks(INSTANCE_ID, 200);
+        start(ExecuteType.MAP, TimeExpressionType.API, null);
+        // This submits them in another thread. The same thread could always acquire the lock again.
+        database.whileSaving.set(() -> assertTimeoutPreemptively(Duration.ofSeconds(5), () -> tracker.join().submitTask(subTasks.subList(100, 200))));
+
+        tracker.join().submitTask(subTasks.subList(0, 100));
+
+        assertEquals(201, database.countTasks(INSTANCE_ID), "including the root task");
+    }
+
+    /**
+     * Otherwise a retry finds it, and reduces the results before there are any.
+     */
+    @Test
+    void lastTaskIsNotLeftBehindIfTheTaskIsStoppedWhileItIsCreated() throws Exception {
+        onDispatch = this::succeed;
+        start(ExecuteType.MAP_REDUCE, TimeExpressionType.API, null);
+
+        stopDuringNextSave().get(10, TimeUnit.SECONDS);
+
+        assertDestroyed();
+    }
+
+    @Test
     void launchInProgressIsAbandonedIfTheTaskIsStopped() throws Exception {
-        database.whileSaving.set(this::stop);
+        CompletableFuture<Void> stopped = stopDuringNextSave();
 
         start(ExecuteType.STANDALONE, TimeExpressionType.FIXED_RATE, "1000");
-        assertThreadsExit();
+        stopped.get(5, TimeUnit.SECONDS);
+        assertDestroyed();
 
         assertEquals(0, dispatchedTasks());
     }
@@ -289,6 +381,25 @@ class HeavyTaskTrackerDestroyTest {
      */
     private void stop() {
         CompletableFuture.runAsync(() -> tracker.join().stopTask()).join();
+    }
+
+    /**
+     * Stops the task while the next tasks are being saved. This takes long enough to delete everything meanwhile, unless stopping waits.
+     *
+     * @return completed when the task has been stopped
+     */
+    private CompletableFuture<Void> stopDuringNextSave() {
+        CompletableFuture<Void> saving = new CompletableFuture<>();
+        database.whileSaving.set(() -> {
+            saving.complete(null);
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                while (!tracker.join().scheduledPool.isShutdown()) {
+                    Thread.sleep(10);
+                }
+            }, "stopping has begun");
+            CommonUtils.easySleep(500);
+        });
+        return saving.thenRunAsync(() -> tracker.join().stopTask());
     }
 
     private WorkerRuntime workerRuntime() {

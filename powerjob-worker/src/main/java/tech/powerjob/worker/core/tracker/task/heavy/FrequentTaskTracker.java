@@ -207,7 +207,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
             }
 
             // 必须先持久化，持久化成功才能 dispatch，否则会导致后续报错（因为DB中没有这个taskId对应的记录，会各种报错）
-            if (!taskPersistenceService.batchSave(Lists.newArrayList(newRootTask))) {
+            if (!saveTasks(Lists.newArrayList(newRootTask))) {
                 log.error("[FQTaskTracker-{}] Launcher create new root task failed.", instanceId);
                 processFinishedSubInstance(subInstanceId, false, "LAUNCH_FAILED");
                 return;
