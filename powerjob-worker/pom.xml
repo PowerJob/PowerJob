@@ -5,28 +5,18 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
 
     <modelVersion>4.0.0</modelVersion>
     <artifactId>powerjob-worker</artifactId>
     <name>powerjob-worker</name>
-    <version>5.1.7</version>
     <packaging>jar</packaging>
 
     <properties>
         <spring.version>5.3.31</spring.version>
         <h2.db.version>2.2.224</h2.db.version>
         <hikaricp.version>4.0.3</hikaricp.version>
-        <junit.version>5.9.1</junit.version>
-
-        <logback.version>1.2.13</logback.version>
-
-        <powerjob-common.version>5.1.7</powerjob-common.version>
-        <powerjob-remote-framework.version>5.1.7</powerjob-remote-framework.version>
-        <powerjob-remote-impl-akka.version>5.1.7</powerjob-remote-impl-akka.version>
-        <powerjob-remote-impl-http.version>5.1.7</powerjob-remote-impl-http.version>
-        <powerjob-remote-impl-mu.version>5.1.7</powerjob-remote-impl-mu.version>
     </properties>
 
     <dependencies>
@@ -35,14 +25,14 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-common</artifactId>
-            <version>${powerjob-common.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- PowerJob 通讯框架 -->
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-framework</artifactId>
-            <version>${powerjob-remote-framework.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- PowerJob 通讯层具体实现，按需选择自己需要的通讯器即可。如果包冲突可尝试更换通讯器实现，并排除未使用的通讯器包 -->
@@ -50,17 +40,17 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-akka</artifactId>
-            <version>${powerjob-remote-impl-akka.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-http</artifactId>
-            <version>${powerjob-remote-impl-http.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-remote-impl-mu</artifactId>
-            <version>${powerjob-remote-impl-mu.version}</version>
+            <version>${powerjob.version}</version>
         </dependency>
 
         <!-- h2 database -->
@@ -103,4 +93,24 @@
 
     </dependencies>
 
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-toolchains-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-source-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-jar-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
 </project>

@@ -41,24 +41,16 @@ public class ServerElectionService {
 
     private final AppInfoRepository appInfoRepository;
 
-    private final AppOwnershipService appOwnershipService;
-
     private final int accurateSelectServerPercentage;
 
     private static final int RETRY_TIMES = 10;
-    /**
-     * 连续多次 PING 失败才认为 server 已下线，避免短暂停顿（比如 GC）或网络抖动导致误切换
-     * 次数不宜过多：server 真正宕机时，每个应用的接管都需要等待所有 PING 超时，且需要在 worker 请求 /server/acquire 的读超时（5s）内完成
-     */
-    private static final int PING_ATTEMPTS = 2;
     private static final long PING_TIMEOUT_MS = 1000;
     private static final String SERVER_ELECT_LOCK = "server_elect_%d";
 
-    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository, AppOwnershipService appOwnershipService, @Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage) {
+    public ServerElectionService(LockService lockService, TransportService transportService, AppInfoRepository appInfoRepository,@Value("${oms.accurate.select.server.percentage}") int accurateSelectServerPercentage) {
         this.lockService = lockService;
         this.transportService = transportService;
         this.appInfoRepository = appInfoRepository;
-        this.appOwnershipService = appOwnershipService;
         this.accurateSelectServerPercentage = accurateSelectServerPercentage;
     }
 
@@ -120,12 +112,7 @@ public class ServerElectionService {
                 final ProtocolInfo targetProtocolInfo = transportService.allProtocols().get(protocol);
                 if (targetProtocolInfo != null) {
                     // 注意，写入 AppInfoDO#currentServer 的永远是 default 的绑定地址，仅在返回的时候特殊处理为协议地址
-                    String localAddress = transportService.defaultProtocol().getAddress();
-                    // 本机 PING 自己失败时会重新接管本就归属于自己的应用，归属权没有变化，不能重新计时
-                    if (!localAddress.equals(appInfo.getCurrentServer())) {
-                        appOwnershipService.onTakeover(appId, System.currentTimeMillis());
-                    }
-                    appInfo.setCurrentServer(localAddress);
+                    appInfo.setCurrentServer(transportService.defaultProtocol().getAddress());
                     appInfo.setGmtModified(new Date());
 
                     appInfoRepository.saveAndFlush(appInfo);
@@ -157,34 +144,32 @@ public class ServerElectionService {
             return null;
         }
 
+        Ping ping = new Ping();
+        ping.setCurrentTime(System.currentTimeMillis());
+
         URL targetUrl = ServerURLFactory.ping2Friend(serverAddress);
-        for (int i = 1; i <= PING_ATTEMPTS; i++) {
-            Ping ping = new Ping();
-            ping.setCurrentTime(System.currentTimeMillis());
-            try {
-                AskResponse response = transportService.ask(transportService.defaultProtocol().getProtocol(), targetUrl, ping, AskResponse.class)
-                        .toCompletableFuture()
-                        .get(PING_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                if (response.isSuccess()) {
-                    // 检测通过的是远程 server 的暴露地址，需要返回 worker 需要的协议地址
-                    final JSONObject protocolInfo = JsonUtils.parseObject(response.getData(), JSONObject.class).getJSONObject(protocol);
-                    if (protocolInfo != null) {
-                        downServerCache.remove(serverAddress);
-                        ProtocolInfo remoteProtocol = protocolInfo.toJavaObject(ProtocolInfo.class);
-                        log.info("[ServerElection] server[{}] is active, it will be the master, final protocol={}", serverAddress, remoteProtocol);
-                        // 4.3.3 升级 4.3.4 过程中，未升级的 server 还不存在 externalAddress，需要使用 address 兼容
-                        return Optional.ofNullable(remoteProtocol.getExternalAddress()).orElse(remoteProtocol.getAddress());
-                    }
+        try {
+            AskResponse response = transportService.ask(transportService.defaultProtocol().getProtocol(), targetUrl, ping, AskResponse.class)
+                    .toCompletableFuture()
+                    .get(PING_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (response.isSuccess()) {
+                // 检测通过的是远程 server 的暴露地址，需要返回 worker 需要的协议地址
+                final JSONObject protocolInfo = JsonUtils.parseObject(response.getData(), JSONObject.class).getJSONObject(protocol);
+                if (protocolInfo != null) {
+                    downServerCache.remove(serverAddress);
+                    ProtocolInfo remoteProtocol = protocolInfo.toJavaObject(ProtocolInfo.class);
+                    log.info("[ServerElection] server[{}] is active, it will be the master, final protocol={}", serverAddress, remoteProtocol);
+                    // 4.3.3 升级 4.3.4 过程中，未升级的 server 还不存在 externalAddress，需要使用 address 兼容
+                    return Optional.ofNullable(remoteProtocol.getExternalAddress()).orElse(remoteProtocol.getAddress());
+                } else {
                     log.warn("[ServerElection] server[{}] is active but don't have target protocol", serverAddress);
-                    break;
                 }
-            } catch (TimeoutException te) {
-                log.warn("[ServerElection] ping server[{}] timeout, attempt: {}/{}", serverAddress, i, PING_ATTEMPTS);
-            } catch (Exception e) {
-                log.warn("[ServerElection] ping server[{}] failed with unknown case, attempt: {}/{}", serverAddress, i, PING_ATTEMPTS, e);
             }
+        } catch (TimeoutException te) {
+            log.warn("[ServerElection] server[{}] was down due to ping timeout!", serverAddress);
+        } catch (Exception e) {
+            log.warn("[ServerElection] server[{}] was down with unknown case!", serverAddress, e);
         }
-        log.warn("[ServerElection] server[{}] can't serve protocol[{}], try to elect a new server", serverAddress, protocol);
         downServerCache.add(serverAddress);
         return null;
     }

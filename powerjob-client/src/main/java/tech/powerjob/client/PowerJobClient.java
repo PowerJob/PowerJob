@@ -1,10 +1,34 @@
 package tech.powerjob.client;
 
+import static tech.powerjob.client.TypeStore.APP_AUTH_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.INSTANCE_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.INTEGER_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.JOB_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LIST_INSTANCE_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LIST_JOB_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LIST_LONG_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LIST_SAVE_JOB_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LONG_POWER_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.LONG_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.PAGE_INSTANCE_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.SAVE_JOB_INFO_REQUEST_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.VOID_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.WF_INSTANCE_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.WF_NODE_LIST_RESULT_TYPE;
+import static tech.powerjob.client.TypeStore.WF_RESULT_TYPE;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+
+import org.apache.commons.lang3.StringUtils;
+
 import com.alibaba.fastjson.JSON;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 import tech.powerjob.client.module.AppAuthRequest;
 import tech.powerjob.client.module.AppAuthResult;
 import tech.powerjob.client.service.PowerRequestBody;
@@ -14,23 +38,27 @@ import tech.powerjob.common.OpenAPIConstant;
 import tech.powerjob.common.enums.EncryptType;
 import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.exception.PowerJobException;
+import tech.powerjob.common.model.JobIdListInfo;
+import tech.powerjob.common.model.RetryInstanceListInfo;
+import tech.powerjob.common.model.RunJobIdListInfo;
+import tech.powerjob.common.model.SaveJobListInfo;
 import tech.powerjob.common.request.http.RunJobRequest;
 import tech.powerjob.common.request.http.SaveJobInfoRequest;
 import tech.powerjob.common.request.http.SaveWorkflowNodeRequest;
 import tech.powerjob.common.request.http.SaveWorkflowRequest;
 import tech.powerjob.common.request.query.InstancePageQuery;
 import tech.powerjob.common.request.query.JobInfoQuery;
-import tech.powerjob.common.response.*;
+import tech.powerjob.common.response.InstanceInfoDTO;
+import tech.powerjob.common.response.JobInfoDTO;
+import tech.powerjob.common.response.PageResult;
+import tech.powerjob.common.response.PowerResultDTO;
+import tech.powerjob.common.response.ResultDTO;
+import tech.powerjob.common.response.WorkflowInfoDTO;
+import tech.powerjob.common.response.WorkflowInstanceInfoDTO;
+import tech.powerjob.common.response.WorkflowNodeInfoDTO;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.common.utils.DigestUtils;
-
-import java.io.Closeable;
-import java.io.IOException;
-import java.util.List;
-import java.util.Map;
-
-import static tech.powerjob.client.TypeStore.*;
 
 /**
  * PowerJobClient, the client for OpenAPI.
@@ -117,6 +145,11 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         return JSON.parseObject(post, LONG_RESULT_TYPE);
     }
 
+    @Override
+    public ResultDTO<List<SaveJobInfoRequest>> saveJobList(SaveJobListInfo saveJobListInfo) {
+        String post = requestService.request(OpenAPIConstant.SAVE_JOB_LIST, PowerRequestBody.newJsonRequestBody(saveJobListInfo));
+        return JSON.parseObject(post, LIST_SAVE_JOB_RESULT_TYPE);
+    }
 
     /**
      * Copy one Job
@@ -141,6 +174,12 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         param.put("appId", appId.toString());
         String post = requestService.request(OpenAPIConstant.EXPORT_JOB, PowerRequestBody.newFormRequestBody(param));
         return JSON.parseObject(post, SAVE_JOB_INFO_REQUEST_RESULT_TYPE);
+    }
+
+    @Override
+    public ResultDTO<List<SaveJobInfoRequest>> exportJobList(JobIdListInfo jobIdInfo) {
+        String post = requestService.request(OpenAPIConstant.EXPORT_JOB_LIST, PowerRequestBody.newJsonRequestBody(jobIdInfo));
+        return JSON.parseObject(post, LIST_SAVE_JOB_RESULT_TYPE);
     }
 
     /**
@@ -184,6 +223,34 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         return JSON.parseObject(post, LIST_JOB_RESULT_TYPE);
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: queryJobByIdList
+     * @params [jobIdList]
+     * @return tech.powerjob.common.response.ResultDTO<java.util.List < tech.powerjob.common.response.JobInfoDTO>>
+     * @time 2025/7/21 10:54
+     */
+    @Override
+    public ResultDTO<List<JobInfoDTO>> queryJobByIdList(List<Long> jobIdList) {
+        String post = requestService.request(OpenAPIConstant.QUERY_JOB_BY_ID_LIST, PowerRequestBody.newJsonRequestBody(jobIdList));
+        return JSON.parseObject(post, LIST_JOB_RESULT_TYPE);
+    }
+
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: queryJobByNameList
+     * @params [jobNameList]
+     * @return tech.powerjob.common.response.ResultDTO<java.util.List<tech.powerjob.common.response.JobInfoDTO>>
+     * @time 2025/11/20 11:46
+     */
+    @Override
+    public ResultDTO<List<JobInfoDTO>> queryJobByNameList(List<String> jobNameList) {
+        String post = requestService.request(OpenAPIConstant.QUERY_JOB_BY_NAME_LIST, PowerRequestBody.newJsonRequestBody(jobNameList));
+        return JSON.parseObject(post, LIST_JOB_RESULT_TYPE);
+    }
+
     /**
      * Disable one Job by jobId
      *
@@ -196,6 +263,20 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         param.put("jobId", jobId.toString());
         param.put("appId", appId.toString());
         String post = requestService.request(OpenAPIConstant.DISABLE_JOB, PowerRequestBody.newFormRequestBody(param));
+        return JSON.parseObject(post, VOID_RESULT_TYPE);
+    }
+
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: disableJobList
+     * @params [jobIdList]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 13:41
+     */
+    @Override
+    public ResultDTO<Void> disableJobList(JobIdListInfo jobIdInfo) {
+        String post = requestService.request(OpenAPIConstant.DISABLE_JOB_LIST, PowerRequestBody.newJsonRequestBody(jobIdInfo));
         return JSON.parseObject(post, VOID_RESULT_TYPE);
     }
 
@@ -229,6 +310,20 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         return JSON.parseObject(post, VOID_RESULT_TYPE);
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: deleteJobList
+     * @params [jobIdInfo]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 13:34
+     */
+    @Override
+    public ResultDTO<Void> deleteJobList(JobIdListInfo jobIdInfo) {
+        String post = requestService.request(OpenAPIConstant.DELETE_JOB_LIST, PowerRequestBody.newJsonRequestBody(jobIdInfo));
+        return JSON.parseObject(post, VOID_RESULT_TYPE);
+    }
+
     /**
      * Run a job once
      *
@@ -242,6 +337,17 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
 
         RunJobRequest runJobRequest = new RunJobRequest().setJobId(jobId).setInstanceParams(instanceParams).setDelay(delayMS);
         return runJob(runJobRequest);
+		
+//		Map<String, String> param = Maps.newHashMap();
+//        param.put("jobId", jobId.toString());
+//        param.put("appId", appId.toString());
+//        param.put("delay", String.valueOf(delayMS));
+//
+//        if (StringUtils.isNotEmpty(instanceParams)) {
+//            param.put("instanceParams", instanceParams);
+//        }
+//        String post = requestService.request(OpenAPIConstant.RUN_JOB, PowerRequestBody.newFormRequestBody(param));
+//        return JSON.parseObject(post, LONG_RESULT_TYPE);
     }
 
     public ResultDTO<Long> runJob(Long jobId) {
@@ -253,6 +359,21 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         runJobRequest.setAppId(appId);
         String post = requestService.request(OpenAPIConstant.RUN_JOB2, PowerRequestBody.newJsonRequestBody(runJobRequest));
         return JSON.parseObject(post, LONG_POWER_RESULT_TYPE);
+    }
+	
+	
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: runJobList
+     * @params [runJobIdListInfoList]
+     * @return tech.powerjob.common.response.ResultDTO<java.util.List < java.lang.Long>>
+     * @time 2025/7/21 14:28
+     */
+    @Override
+    public ResultDTO<List<Long>> runJobList(List<RunJobIdListInfo> runJobIdListInfoList) {
+        String post = requestService.request(OpenAPIConstant.RUN_JOB_LIST, PowerRequestBody.newJsonRequestBody(runJobIdListInfoList));
+        return JSON.parseObject(post, LIST_LONG_RESULT_TYPE);
     }
 
     /* ************* Instance API list ************* */
@@ -306,6 +427,20 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         return JSON.parseObject(post, VOID_RESULT_TYPE);
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: retryInstanceList
+     * @params [retryInstanceListInfo]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 14:35
+     */
+    @Override
+    public ResultDTO<Void> retryInstanceList(RetryInstanceListInfo retryInstanceListInfo) {
+        String post = requestService.request(OpenAPIConstant.RETRY_INSTANCE_LIST, PowerRequestBody.newJsonRequestBody(retryInstanceListInfo));
+        return JSON.parseObject(post, VOID_RESULT_TYPE);
+    }
+
     /**
      * Query status about a job instance
      *
@@ -341,6 +476,12 @@ public class PowerJobClient implements IPowerJobClient, Closeable {
         instancePageQuery.setAppIdEq(appId);
         String post = requestService.request(OpenAPIConstant.QUERY_INSTANCE, PowerRequestBody.newJsonRequestBody(instancePageQuery));
         return JSON.parseObject(post, PAGE_INSTANCE_RESULT_TYPE);
+    }
+
+    @Override
+    public ResultDTO<List<InstanceInfoDTO>> queryInstanceByJobIdList(List<Long> jobIdList) {
+        String post = requestService.request(OpenAPIConstant.QUERY_INSTANCE_LIST, PowerRequestBody.newJsonRequestBody(jobIdList));
+        return JSON.parseObject(post, LIST_INSTANCE_RESULT_TYPE);
     }
 
     /* ************* Workflow API list ************* */

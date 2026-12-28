@@ -1,0 +1,24 @@
+[Unit]
+Description=Protocol(TCP/UDP/HTTP/WebSocket) IO for Realtime/Alarm Data
+Documentation=http://www.hiaplant.com/
+After=network-online.target firewalld.service time-set.target
+Wants=network-online.target
+#Requires=protocol-io.socket
+
+[Service]
+Environment=BASE_PATH=/usr/local/hsm-os/apps/powerjob-server-starter-5.1.2.2/
+EnvironmentFile=${BASE_PATH}/config/application.properties
+Type=simple
+#Type=simple exec forking oneshot dbus notify idle
+User=root
+PermissionsStartOnly=true
+ExecStart=/bin/sh -c '${BASE_PATH}/bin/restart.sh -Ddaemon=false'
+Restart=on-failure
+#Restart=always
+ExecStop=/bin/kill -9 
+#ExecReload=/bin/kill -s HUP $MAINPID
+LimitNOFILE=65535
+TimeoutSec=60
+
+[Install]
+WantedBy=multi-user.target

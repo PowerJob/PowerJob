@@ -5,6 +5,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.enums.WorkflowInstanceStatus;
@@ -26,7 +27,6 @@ import tech.powerjob.server.remote.server.redirector.DesignateServer;
 import java.util.Date;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Consumer;
 
 /**
  * 工作流实例服务
@@ -38,6 +38,7 @@ import java.util.function.Consumer;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@Transactional
 public class WorkflowInstanceService {
 
     private final InstanceService instanceService;
@@ -47,8 +48,6 @@ public class WorkflowInstanceService {
     private final WorkflowInstanceManager workflowInstanceManager;
 
     private final WorkflowInfoRepository workflowInfoRepository;
-
-    private final WorkflowInstanceUpdater workflowInstanceUpdater;
 
     /**
      * 停止工作流实例（入口）
@@ -78,12 +77,7 @@ public class WorkflowInstanceService {
     @DesignateServer
     @UseCacheLock(type = "processWfInstance", key = "#wfInstanceId", concurrencyLevel = 1024)
     public void stopWorkflowInstance(Long wfInstanceId, Long appId) {
-        updateWfInstance(wfInstanceId, appId, this::stopWorkflowInstance0);
-        log.info("[WfInstance-{}] stop workflow instance successfully~", wfInstanceId);
-    }
-
-    private void stopWorkflowInstance0(WorkflowInstanceInfoDO wfInstance) {
-        Long wfInstanceId = wfInstance.getWfInstanceId();
+        WorkflowInstanceInfoDO wfInstance = fetchWfInstance(wfInstanceId, appId);
         if (!WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS.contains(wfInstance.getStatus())) {
             throw new PowerJobException("workflow instance already stopped");
         }
@@ -91,35 +85,33 @@ public class WorkflowInstanceService {
         PEWorkflowDAG dag = JSON.parseObject(wfInstance.getDag(), PEWorkflowDAG.class);
         // 遍历所有节点，终止正在运行的
         dag.getNodes().forEach(node -> {
-            if (node.getInstanceId() != null && InstanceStatus.GENERALIZED_RUNNING_STATUS.contains(node.getStatus())) {
-                log.debug("[WfInstance-{}] instance({}) is running, try to stop it now.", wfInstanceId, node.getInstanceId());
-                node.setStatus(InstanceStatus.STOPPED.getV());
-                node.setResult(SystemInstanceResult.STOPPED_BY_USER);
-                // 特殊处理嵌套工作流节点
-                if (Objects.equals(node.getNodeType(), WorkflowNodeType.NESTED_WORKFLOW.getCode())) {
-                    // 在同一个事务中停止，否则期间 server 宕机后子工作流会继续执行，且无法再次停止
-                    wfInstanceInfoRepository.findWithLockByWfInstanceId(node.getInstanceId())
-                            .filter(child -> WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS.contains(child.getStatus()))
-                            .ifPresent(this::stopWorkflowInstance0);
-                } else {
-                    // 先停止工作流实例，再停止任务实例，避免期间完成的任务实例继续触发后续节点
-                    workflowInstanceUpdater.afterCommit(() -> stopInstance(wfInstance, node));
+            try {
+                if (node.getInstanceId() != null && InstanceStatus.GENERALIZED_RUNNING_STATUS.contains(node.getStatus())) {
+                    log.debug("[WfInstance-{}] instance({}) is running, try to stop it now.", wfInstanceId, node.getInstanceId());
+                    node.setStatus(InstanceStatus.STOPPED.getV());
+                    node.setResult(SystemInstanceResult.STOPPED_BY_USER);
+                    // 特殊处理嵌套工作流节点
+                    if (Objects.equals(node.getNodeType(), WorkflowNodeType.NESTED_WORKFLOW.getCode())) {
+                        stopWorkflowInstance(node.getInstanceId(), appId);
+                        //
+                    } else {
+                        // 注意，这里并不保证一定能终止正在运行的实例
+                        instanceService.stopInstance(appId, node.getInstanceId());
+                    }
                 }
+            } catch (Exception e) {
+                log.warn("[WfInstance-{}] stop instance({}) failed.", wfInstanceId, JSON.toJSONString(node), e);
             }
         });
 
         // 修改数据库状态
         wfInstance.setDag(JSON.toJSONString(dag));
-        workflowInstanceManager.handleWfInstanceFinalStatus(wfInstance, SystemInstanceResult.STOPPED_BY_USER, WorkflowInstanceStatus.STOPPED);
-    }
+        wfInstance.setStatus(WorkflowInstanceStatus.STOPPED.getV());
+        wfInstance.setResult(SystemInstanceResult.STOPPED_BY_USER);
+        wfInstance.setGmtModified(new Date());
+        wfInstanceInfoRepository.saveAndFlush(wfInstance);
 
-    private void stopInstance(WorkflowInstanceInfoDO wfInstance, PEWorkflowDAG.Node node) {
-        try {
-            // 注意，这里并不保证一定能终止正在运行的实例
-            instanceService.stopInstance(wfInstance.getAppId(), node.getInstanceId());
-        } catch (Exception e) {
-            log.warn("[WfInstance-{}] stop instance({}) failed.", wfInstance.getWfInstanceId(), JSON.toJSONString(node), e);
-        }
+        log.info("[WfInstance-{}] stop workflow instance successfully~", wfInstanceId);
     }
 
     /**
@@ -131,10 +123,7 @@ public class WorkflowInstanceService {
     @DesignateServer
     @UseCacheLock(type = "processWfInstance", key = "#wfInstanceId", concurrencyLevel = 1024)
     public void retryWorkflowInstance(Long wfInstanceId, Long appId) {
-        updateWfInstance(wfInstanceId, appId, this::retryWorkflowInstance0);
-    }
-
-    private void retryWorkflowInstance0(WorkflowInstanceInfoDO wfInstance) {
+        WorkflowInstanceInfoDO wfInstance = fetchWfInstance(wfInstanceId, appId);
         // 仅允许重试 失败的工作流
         if (WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS.contains(wfInstance.getStatus())) {
             throw new PowerJobException("workflow instance is running");
@@ -168,15 +157,9 @@ public class WorkflowInstanceService {
         wfInstance.setGmtModified(new Date());
         wfInstanceInfoRepository.saveAndFlush(wfInstance);
         // 立即开始
-        workflowInstanceUpdater.afterCommit(() -> workflowInstanceManager.start(workflowInfo.get(), wfInstance.getWfInstanceId()));
+        workflowInstanceManager.start(workflowInfo.get(), wfInstanceId);
     }
 
-
-    private void updateWfInstance(Long wfInstanceId, Long appId, Consumer<WorkflowInstanceInfoDO> action) {
-        // 校验工作流实例是否存在以及归属的应用
-        fetchWfInstance(wfInstanceId, appId);
-        workflowInstanceUpdater.update(wfInstanceId, action);
-    }
 
     public WorkflowInstanceInfoDTO fetchWorkflowInstanceInfo(Long wfInstanceId, Long appId) {
         WorkflowInstanceInfoDO wfInstance = fetchWfInstance(wfInstanceId, appId);
@@ -209,11 +192,8 @@ public class WorkflowInstanceService {
     @DesignateServer
     @UseCacheLock(type = "processWfInstance", key = "#wfInstanceId", concurrencyLevel = 1024)
     public void markNodeAsSuccess(Long appId, Long wfInstanceId, Long nodeId) {
-        updateWfInstance(wfInstanceId, appId, wfInstance -> markNodeAsSuccess0(wfInstance, nodeId));
-    }
 
-    private void markNodeAsSuccess0(WorkflowInstanceInfoDO wfInstance, Long nodeId) {
-
+        WorkflowInstanceInfoDO wfInstance = fetchWfInstance(wfInstanceId, appId);
         // 校验工作流实例状态，运行中的不允许处理
         if (WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS.contains(wfInstance.getStatus())) {
             throw new PowerJobException("you can't mark the node in a running workflow!");

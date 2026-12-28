@@ -5,29 +5,22 @@
     <parent>
         <artifactId>powerjob</artifactId>
         <groupId>tech.powerjob</groupId>
-        <version>5.1.7</version>
+        <version>5.1.2.2</version>
     </parent>
 
     <modelVersion>4.0.0</modelVersion>
     <artifactId>powerjob-official-processors</artifactId>
     <name>powerjob-official-processors</name>
-    <version>5.1.7</version>
     <packaging>jar</packaging>
 
     <properties>
-
         <mvn.shade.plugin.version>3.2.4</mvn.shade.plugin.version>
-
         <!-- 不会被打包的部分，scope 只能是 test 或 provide -->
-        <junit.version>5.9.1</junit.version>
-        <logback.version>1.2.13</logback.version>
-        <powerjob.worker.version>5.1.7</powerjob.worker.version>
         <h2.db.version>2.2.224</h2.db.version>
         <mysql.version>8.0.28</mysql.version>
         <spring.version>5.3.31</spring.version>
 
         <!-- 全部 shade 化，避免依赖冲突 -->
-        <fastjson.version>1.2.84</fastjson.version>
         <okhttp.version>3.14.9</okhttp.version>
         <guava.version>30.1.1-jre</guava.version>
         <commons.io.version>2.11.0</commons.io.version>
@@ -72,7 +65,7 @@
         <dependency>
             <groupId>tech.powerjob</groupId>
             <artifactId>powerjob-worker</artifactId>
-            <version>${powerjob.worker.version}</version>
+            <version>${powerjob.version}</version>
             <scope>provided</scope>
         </dependency>
 
@@ -125,6 +118,22 @@
 
     <build>
         <plugins>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-toolchains-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-source-plugin</artifactId>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-jar-plugin</artifactId>
+			</plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>

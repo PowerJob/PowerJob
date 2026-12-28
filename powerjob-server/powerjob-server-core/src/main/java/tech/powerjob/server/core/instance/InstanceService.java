@@ -1,12 +1,25 @@
 package tech.powerjob.server.core.instance;
 
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import static tech.powerjob.common.enums.InstanceStatus.RUNNING;
+import static tech.powerjob.common.enums.InstanceStatus.STOPPED;
+
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import org.apache.commons.lang3.ObjectUtils;
 import org.springframework.beans.BeanUtils;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.RemoteConstant;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enums.InstanceStatus;
@@ -37,15 +50,6 @@ import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.transporter.impl.ServerURLFactory;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
 
-import java.util.Date;
-import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
-
-import static tech.powerjob.common.enums.InstanceStatus.RUNNING;
-import static tech.powerjob.common.enums.InstanceStatus.STOPPED;
-
 /**
  * 任务运行实例服务
  *
@@ -55,6 +59,7 @@ import static tech.powerjob.common.enums.InstanceStatus.STOPPED;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@Transactional
 public class InstanceService {
 
     private final TransportService transportService;
@@ -72,11 +77,6 @@ public class InstanceService {
     private final WorkerClusterQueryService workerClusterQueryService;
 
     private final InstanceLogService instanceLogService;
-
-    /**
-     * 需要小于 OpenAPI 客户端的超时时间（默认 2 秒），否则客户端会重发请求
-     */
-    private static final long RUNNING_CHECK_TIMEOUT_MS = 1000;
 
     /**
      * 创建任务实例（注意，该方法并不调用 saveAndFlush，如果有需要立即同步到DB的需求，请在方法结束后手动调用 flush）
@@ -153,7 +153,7 @@ public class InstanceService {
 
             /*
             不可靠通知停止 TaskTracker
-            假如没有成功关闭，之后 TaskTracker 会再次 reportStatus，届时会再次通知其停止，见 InstanceManager#updateStatus
+            假如没有成功关闭，之后 TaskTracker 会再次 reportStatus，按照流程，instanceLog 会被更新为 RUNNING，开发者可以再次手动关闭
              */
             Optional<WorkerInfo> workerInfoOpt = workerClusterQueryService.getWorkerInfoByAddress(instanceInfo.getAppId(), instanceInfo.getTaskTrackerAddress());
             if (workerInfoOpt.isPresent()) {
@@ -184,17 +184,12 @@ public class InstanceService {
         log.info("[Instance-{}] retry instance in appId: {}", instanceId, appId);
 
         InstanceInfoDO instanceInfo = fetchInstanceInfo(instanceId);
-        int originStatus = instanceInfo.getStatus();
-        if (!InstanceStatus.FINISHED_STATUS.contains(originStatus)) {
+        if (!InstanceStatus.FINISHED_STATUS.contains(instanceInfo.getStatus())) {
             throw new PowerJobException("Only stopped instance can be retry!");
         }
         // 暂时不支持工作流任务的重试
         if (instanceInfo.getWfInstanceId() != null) {
             throw new PowerJobException("Workflow's instance do not support retry!");
-        }
-        // 停止只是通知 TaskTracker，处理器可能还在执行。此时重试，派发到同一台机器会被忽略，派发到其他机器则会同时执行
-        if (isStillRunning(instanceInfo)) {
-            throw new PowerJobException(String.format("The previous execution is still running on worker[%s], please retry after it ends!", instanceInfo.getTaskTrackerAddress()));
         }
 
         instanceInfo.setStatus(InstanceStatus.WAITING_DISPATCH.getV());
@@ -203,10 +198,7 @@ public class InstanceService {
         instanceInfo.setActualTriggerTime(null);
         instanceInfo.setTaskTrackerAddress(null);
         instanceInfo.setResult(null);
-        // 带条件更新，重复点击重试时只有一次生效
-        if (instanceInfoRepository.update4Retry(instanceId, instanceInfo.getStatus(), instanceInfo.getExpectedTriggerTime(), originStatus) == 0) {
-            throw new PowerJobException("Only stopped instance can be retry!");
-        }
+        instanceInfoRepository.saveAndFlush(instanceInfo);
 
         // 派发任务
         Long jobId = instanceInfo.getJobId();
@@ -236,7 +228,7 @@ public class InstanceService {
             if (timerFuture != null) {
                 success = timerFuture.cancel();
             } else {
-                // 调用该接口时间和预计调度时间相近时，理论上会出现问题，cancel 状态还没写进去另一边就完成了 dispatch，任务仍会执行，直到 TaskTracker 上报时才会被通知停止，见 InstanceManager#updateStatus
+                // 调用该接口时间和预计调度时间相近时，理论上会出现问题，cancel 状态还没写进去另一边就完成了 dispatch，随后状态会被覆盖
                 // 解决该问题的成本极高（分布式锁），因此选择不解决
                 // 该接口使用条件：调用接口时间与待取消任务的预计执行时间有一定时间间隔，否则不保证可靠性
                 success = InstanceStatus.WAITING_DISPATCH.getV() == instanceInfo.getStatus();
@@ -347,27 +339,6 @@ public class InstanceService {
         return detail;
     }
 
-    /**
-     * 询问 TaskTracker 任务实例是否仍在执行，无法确认时视为已经结束
-     */
-    private boolean isStillRunning(InstanceInfoDO instanceInfo) {
-        Optional<WorkerInfo> workerInfoOpt = workerClusterQueryService.getWorkerInfoByAddress(instanceInfo.getAppId(), instanceInfo.getTaskTrackerAddress());
-        if (!workerInfoOpt.isPresent() || workerInfoOpt.get().timeout()) {
-            return false;
-        }
-        WorkerInfo workerInfo = workerInfoOpt.get();
-        ServerQueryInstanceStatusReq req = new ServerQueryInstanceStatusReq(instanceInfo.getInstanceId(), null);
-        try {
-            AskResponse askResponse = transportService.ask(workerInfo.getProtocol(), ServerURLFactory.queryInstance2Worker(workerInfo.getAddress()), req, AskResponse.class)
-                    .toCompletableFuture()
-                    .get(RUNNING_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            return askResponse.isSuccess();
-        } catch (Exception e) {
-            log.warn("[Instance-{}] ask InstanceStatus from TaskTracker failed, exception is {}", instanceInfo.getInstanceId(), e.toString());
-            return false;
-        }
-    }
-
     private InstanceInfoDO fetchInstanceInfo(Long instanceId) {
         InstanceInfoDO instanceInfoDO = instanceInfoRepository.findByInstanceId(instanceId);
         if (instanceInfoDO == null) {
@@ -381,5 +352,18 @@ public class InstanceService {
         InstanceInfoDTO instanceInfoDTO = new InstanceInfoDTO();
         BeanUtils.copyProperties(instanceInfoDO, instanceInfoDTO);
         return instanceInfoDTO;
+    }
+
+    public List<InstanceInfoDTO> selectByJobIdList(List<Long> jobIdList) {
+        List<InstanceInfoDO> instanceInfoDOByJobIdList = instanceInfoRepository.findInstanceInfoDOByJobIdList(jobIdList);
+        List<InstanceInfoDTO> result = new ArrayList<>();
+        if (ObjectUtils.isNotEmpty(instanceInfoDOByJobIdList)) {
+            instanceInfoDOByJobIdList.forEach((e) -> {
+                InstanceInfoDTO instanceInfoDTO = new InstanceInfoDTO();
+                BeanUtils.copyProperties(e, instanceInfoDTO);
+                result.add(instanceInfoDTO);
+            });
+        }
+        return result;
     }
 }

@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.model.LifeCycle;
@@ -44,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@Transactional(rollbackFor = Exception.class)
 public class InstanceManager implements TransportServiceAware {
 
     private final AlarmCenter alarmCenter;
@@ -92,15 +94,6 @@ public class InstanceManager implements TransportServiceAware {
         }
 
         int originStatus = instanceInfo.getStatus();
-        // 已停止（取消）的实例不再接受上报，否则状态会被覆盖，甚至被重新派发 GitHub#892
-        if (originStatus == InstanceStatus.STOPPED.getV() || originStatus == InstanceStatus.CANCELED.getV()) {
-            log.warn("[InstanceManager-{}] receive TaskTracker's report: {}, but current instance is already stopped or canceled, this report will be dropped.", instanceId, req);
-            // 仍在运行，可能是停止通知没有送达，再次通知。派发期间被停止（取消）的实例没有记录本次派发的 TaskTracker 地址，因此通知上报方
-            if (!InstanceStatus.FINISHED_STATUS.contains(req.getInstanceStatus())) {
-                stopInstance(instanceInfo, req.getSourceAddress());
-            }
-            return;
-        }
         // 丢弃过期的上报数据
         if (req.getReportTime() <= instanceInfo.getLastReportTime()) {
             log.warn("[InstanceManager-{}] receive the expired status report request: {}, this report will be dropped.", instanceId, req);
@@ -126,24 +119,20 @@ public class InstanceManager implements TransportServiceAware {
             // fix issue 375
             if (instanceInfo.getStatus() == InstanceStatus.FAILED.getV()) {
                 log.warn("[InstanceManager-{}] receive TaskTracker's report: {}, but current instance is already failed, this instance should be killed.", instanceId, req);
-                stopInstance(instanceInfo, req.getSourceAddress());
+                stopInstance(instanceId, instanceInfo);
                 return;
             }
             LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
             // 检查生命周期是否已结束
             if (lifeCycle.getEnd() != null && lifeCycle.getEnd() <= System.currentTimeMillis()) {
-                stopInstance(instanceInfo, req.getSourceAddress());
+                stopInstance(instanceId, instanceInfo);
                 instanceInfo.setStatus(InstanceStatus.SUCCEED.getV());
             } else {
                 instanceInfo.setStatus(receivedInstanceStatus.getV());
             }
             instanceInfo.setResult(req.getResult());
             instanceInfo.setRunningTimes(req.getTotalTaskNum());
-            if (instanceInfo.getStatus() == InstanceStatus.RUNNING.getV()) {
-                updateUnfinishedInstance(instanceInfo, originStatus);
-            } else {
-                instanceInfoRepository.saveAndFlush(instanceInfo);
-            }
+            instanceInfoRepository.saveAndFlush(instanceInfo);
             // 任务需要告警
             if (req.isNeedAlert()) {
                 log.info("[InstanceManager-{}] receive frequent task alert req,time:{},content:{}", instanceId, req.getReportTime(), req.getAlertContent());
@@ -191,24 +180,17 @@ public class InstanceManager implements TransportServiceAware {
             processFinishedInstance(instanceId, req.getWfInstanceId(), receivedInstanceStatus, req.getResult());
             return;
         }
-        updateUnfinishedInstance(instanceInfo, originStatus);
-    }
-
-    /**
-     * 带条件更新未结束的实例，避免覆盖处理上报期间的状态变更（比如用户停止）
-     * 仅更新状态、运行次数、上报时间和修改时间
-     */
-    private void updateUnfinishedInstance(InstanceInfoDO instanceInfo, int originStatus) {
+        // 带条件更新
         final int i = instanceInfoRepository.updateStatusChangeInfoByInstanceIdAndStatus(instanceInfo.getLastReportTime(), instanceInfo.getGmtModified(), instanceInfo.getRunningTimes(), instanceInfo.getStatus(), instanceInfo.getInstanceId(), originStatus);
         if (i == 0) {
-            log.warn("[InstanceManager-{}] update instance status failed, maybe the instance status has been changed by other thread. discard this status change,{}", instanceInfo.getInstanceId(), instanceInfo);
+            log.warn("[InstanceManager-{}] update instance status failed, maybe the instance status has been changed by other thread. discard this status change,{}", instanceId, instanceInfo);
         }
     }
 
-    private void stopInstance(InstanceInfoDO instanceInfo, String taskTrackerAddress) {
-        Optional<WorkerInfo> workerInfoOpt = workerClusterQueryService.getWorkerInfoByAddress(instanceInfo.getAppId(), taskTrackerAddress);
+    private void stopInstance(Long instanceId, InstanceInfoDO instanceInfo) {
+        Optional<WorkerInfo> workerInfoOpt = workerClusterQueryService.getWorkerInfoByAddress(instanceInfo.getAppId(), instanceInfo.getTaskTrackerAddress());
         if (workerInfoOpt.isPresent()) {
-            ServerStopInstanceReq stopInstanceReq = new ServerStopInstanceReq(instanceInfo.getInstanceId());
+            ServerStopInstanceReq stopInstanceReq = new ServerStopInstanceReq(instanceId);
             WorkerInfo workerInfo = workerInfoOpt.get();
             final URL url = ServerURLFactory.stopInstance2Worker(workerInfo.getAddress());
             transportService.tell(workerInfo.getProtocol(), url, stopInstanceReq);

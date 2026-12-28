@@ -47,10 +47,7 @@ public class WorkerInfo {
 
     private List<DeployedContainerInfo> containerInfos;
 
-    /**
-     * worker 心跳超时时间，超过该时间没有收到心跳则认为 worker 已失联
-     */
-    public static final long WORKER_TIMEOUT_MS = 60000;
+    private static final long WORKER_TIMEOUT_MS = 60000;
 
     public void refresh(WorkerHeartbeat workerHeartbeat) {
         address = workerHeartbeat.getWorkerAddress();

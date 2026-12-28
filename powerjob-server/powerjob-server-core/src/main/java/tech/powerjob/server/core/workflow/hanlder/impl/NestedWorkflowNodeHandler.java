@@ -51,7 +51,7 @@ public class NestedWorkflowNodeHandler implements TaskNodeHandler {
         }
         if (node.getInstanceId() != null) {
             // 处理重试的情形，不需要创建实例，仅需要更改对应实例的状态，以及相应的节点状态
-            WorkflowInstanceInfoDO wfInstance = workflowInstanceInfoRepository.findWithLockByWfInstanceId(node.getInstanceId()).orElse(null);
+            WorkflowInstanceInfoDO wfInstance = workflowInstanceInfoRepository.findByWfInstanceId(node.getInstanceId()).orElse(null);
             if (wfInstance == null) {
                 log.error("[Workflow-{}|{}] invalid nested workflow node({}),target workflow instance({}) is not exist!", wfInstanceInfo.getWorkflowId(), wfInstanceInfo.getWfInstanceId(), node.getNodeId(), node.getInstanceId());
                 throw new PowerJobException("invalid nested workflow instance id " + node.getInstanceId());
@@ -65,13 +65,13 @@ public class NestedWorkflowNodeHandler implements TaskNodeHandler {
                 }
                 WorkflowDAGUtils.resetRetryableNode(nodeDag);
                 wfInstance.setDag(JSON.toJSONString(nodeDag));
+                wfInstance.setStatus(WorkflowInstanceStatus.WAITING.getV());
+                wfInstance.setGmtModified(new Date());
+                workflowInstanceInfoRepository.saveAndFlush(wfInstance);
             } catch (Exception e) {
                 log.error("[Workflow-{}|{}] invalid nested workflow node({}),target workflow instance({})'s DAG is illegal!", wfInstanceInfo.getWorkflowId(), wfInstanceInfo.getWfInstanceId(), node.getNodeId(), node.getInstanceId(),e);
                 throw new PowerJobException("illegal nested workflow instance, id : "+ node.getInstanceId());
             }
-            wfInstance.setStatus(WorkflowInstanceStatus.WAITING.getV());
-            wfInstance.setGmtModified(new Date());
-            workflowInstanceInfoRepository.saveAndFlush(wfInstance);
         } else {
             // 透传当前的上下文创建新的工作流实例
             String wfContext = wfInstanceInfo.getWfContext();

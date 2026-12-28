@@ -22,6 +22,26 @@ public class TypeStore {
 
     public static final TypeReference<ResultDTO<Long>> LONG_RESULT_TYPE = new TypeReference<ResultDTO<Long>>(){};
     public static final TypeReference<PowerResultDTO<Long>> LONG_POWER_RESULT_TYPE = new TypeReference<PowerResultDTO<Long>>(){};
+	
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description:
+     * @params
+     * @return
+     * @time 2025/7/21 14:28
+     */
+    public static final TypeReference<ResultDTO<List<Long>>> LIST_LONG_RESULT_TYPE = new TypeReference<ResultDTO<List<Long>>>(){};
+
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description:
+     * @params
+     * @return
+     * @time 2025/7/24 18:10
+     */
+    public static final TypeReference<ResultDTO<List<SaveJobInfoRequest>>> LIST_SAVE_JOB_RESULT_TYPE = new TypeReference<ResultDTO<List<SaveJobInfoRequest>>>(){};
 
     public static final TypeReference<ResultDTO<JobInfoDTO>> JOB_RESULT_TYPE = new TypeReference<ResultDTO<JobInfoDTO>>(){};
 

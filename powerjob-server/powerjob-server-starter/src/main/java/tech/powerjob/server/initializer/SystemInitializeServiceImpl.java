@@ -1,13 +1,24 @@
 package tech.powerjob.server.initializer;
 
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
-import lombok.extern.slf4j.Slf4j;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+
+import javax.annotation.Resource;
+import javax.transaction.Transactional;
+
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+
+import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.common.utils.SysUtils;
 import tech.powerjob.server.auth.PowerJobUser;
@@ -28,13 +39,6 @@ import tech.powerjob.server.web.request.ModifyNamespaceRequest;
 import tech.powerjob.server.web.request.ModifyUserInfoRequest;
 import tech.powerjob.server.web.service.NamespaceWebService;
 import tech.powerjob.server.web.service.PwjbUserWebService;
-
-import javax.annotation.Resource;
-import javax.transaction.Transactional;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.stream.Collectors;
 
 /**
  * 初始化 PowerJob 首次部署相关的内容
@@ -59,6 +63,11 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
     private PowerJobLoginService powerJobLoginService;
     @Resource
     private PowerJobPermissionService powerJobPermissionService;
+    
+    @Value("${oms.auth.initiliaze.app.name:powerjob-worker-default}")
+    private String defaultAppName;
+    @Value("${oms.auth.initiliaze.app.password:powerjob123}")
+    private String defaultAppPassword;
 
     private static final String SYSTEM_ADMIN_NAME = "ADMIN";
 
@@ -68,6 +77,8 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
 
     private static final String TEST_APP_NAME = "powerjob-worker-samples";
     private static final String TEST_APP_PWD = "powerjob123";
+    
+    private static final AtomicLong DEFAULT_ADMIN_ID = new AtomicLong(0);
 
     @Override
     @Transactional(rollbackOn = Exception.class)
@@ -81,10 +92,10 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
 
         // STEP3: 授予全局管理员权限
         powerJobPermissionService.grantRole(RoleScope.GLOBAL, AuthConstants.GLOBAL_ADMIN_TARGET_ID, powerJobUser.getId(), Role.ADMIN, null);
-        log.info("[SystemInitializeService] GRANT ADMIN to user id[{}] successfully!", powerJobUser.getId());
-
-        // Only reveal a generated bootstrap password; configured credentials must never enter logs.
-        if (StringUtils.isEmpty(defaultAdminPassword)) {
+        log.info("[SystemInitializeService] GRANT ADMIN to user[{}] successfully!", powerJobUser);
+        DEFAULT_ADMIN_ID.set(powerJobUser.getId());
+        // 循环10遍，强提醒用户，第一次使用必须更改 admin 密码
+        for (int i = 0; i < 10; i++) {
             log.warn("[SystemInitializeService] The system has automatically created a super administrator account[username={},password={}], please log in and change the password immediately!", username, password);
         }
     }
@@ -122,11 +133,39 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
         List<PowerJobUser> testUsers = testAccounts.stream().map(un -> createUser(un, TRIAL_ENV_ACCOUNT_AND_PWD, false)).collect(Collectors.toList());
         List<Long> testUserIds = testUsers.stream().map(PowerJobUser::getId).collect(Collectors.toList());
 
-        log.info("[SystemInitializeService] [TestEnv] initialized user IDs: {}", testUserIds);
+        log.info("[SystemInitializeService] [TestEnv] test user: {}", testUsers);
 
         AppInfoDO testApp = createApp(TEST_APP_NAME, TEST_APP_PWD, SYSTEM_DEFAULT_NAMESPACE, testUserIds);
-        log.info("[SystemInitializeService] [TestEnv] initialized app ID: {}", testApp.getId());
+        log.info("[SystemInitializeService] [TestEnv] test app: {}", testApp);
     }
+    @Override
+    @Transactional(rollbackOn = Exception.class)
+    public void initDefaultApp() {
+        if (StringUtils.isNotEmpty(defaultAppName)) {
+        	String[] appNames = defaultAppName.split(",");
+        	for (String appName : appNames) {
+        		if (StringUtils.isEmpty(appName)) {
+					continue;
+				}
+        		log.info("[SystemInitializeService] APP {} init ...", appName);
+				initDefaultApp(appName, defaultAppPassword);
+			}
+		}
+    }
+    public void initDefaultApp(String defaultAppName, String defaultAppPassword) {
+    	Optional<AppInfoDO> existOpt = appWebService.findByAppName(defaultAppName);
+    	if (existOpt.isPresent()) {
+    		log.info("[SystemInitializeService] app[{}] already exist, skip", defaultAppName);
+    		return;
+    	}
+    	List<Long> developers = Lists.newArrayList();
+    	if(DEFAULT_ADMIN_ID.get() > 0) {
+			developers.add(DEFAULT_ADMIN_ID.get());
+		}
+    	AppInfoDO appInfoDO = createApp(defaultAppName, defaultAppPassword, SYSTEM_DEFAULT_NAMESPACE, developers);
+    	log.info("[SystemInitializeService] initApp successfully: {}", appInfoDO);
+    }
+
     private PowerJobUser createUser(String username, String password, boolean allowedChangePwd) {
         // STEP1: 创建 PWJB 用户
 
@@ -143,12 +182,12 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
                 createUser.setExtra(JsonUtils.toJSONString(extra));
             }
 
-            log.info("[SystemInitializeService] [username:{}] creating PWJB user", username);
+            log.info("[SystemInitializeService] [username:{}] create PWJB user by request: {}", username, createUser);
             PwjbUserInfoDO nPwjbUser = pwjbUserWebService.save(createUser);
-            log.info("[SystemInitializeService] [username:{}] created PWJB user id: {}", username, nPwjbUser.getId());
+            log.info("[SystemInitializeService] [username:{}]  create PWJB user successfully: {}", username, nPwjbUser);
             return nPwjbUser;
         });
-        log.info("[SystemInitializeService] [username:{}] PWJB user id: {}", username, savedPwjbUser.getId());
+        log.info("[SystemInitializeService] [username:{}] => PwjbUser: {}", username, savedPwjbUser);
 
         // STEP2: 创建 USER 对象
         Map<String, Object> params = Maps.newHashMap();
@@ -158,9 +197,9 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
         LoginRequest loginRequest = new LoginRequest()
                 .setLoginType(AuthConstants.ACCOUNT_TYPE_POWER_JOB)
                 .setOriginParams(JsonUtils.toJSONString(params));
-        log.info("[SystemInitializeService] [username:{}] authenticating initialized user", username);
+        log.info("[SystemInitializeService] [username:{}] create PowerJobUser by request: {}", username, loginRequest);
         PowerJobUser powerJobUser = powerJobLoginService.doLogin(loginRequest);
-        log.info("[SystemInitializeService] [username:{}] authenticated user id: {}", username, powerJobUser.getId());
+        log.info("[SystemInitializeService] [username:{}] create PowerJobUser successfully: {}", username, powerJobUser);
         return powerJobUser;
     }
 
@@ -181,7 +220,7 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
         modifyAppInfoRequest.setPassword(password);
         modifyAppInfoRequest.setNamespaceCode(namespaceCode);
 
-        modifyAppInfoRequest.setTags("test_app");
+        modifyAppInfoRequest.setTags("DEFAULT_APP");
 
         // 禁用靠密码成为管理员
         Map<String, Object> extra = Maps.newHashMap();
@@ -189,13 +228,12 @@ public class SystemInitializeServiceImpl implements SystemInitializeService {
         modifyAppInfoRequest.setExtra(JsonUtils.toJSONString(extra));
 
         ComponentUserRoleInfo componentUserRoleInfo = new ComponentUserRoleInfo();
-        modifyAppInfoRequest.setComponentUserRoleInfo(componentUserRoleInfo);
-
         componentUserRoleInfo.setDeveloper(developers);
-
-        log.info("[SystemInitializeService] [app:{}] creating app", appName);
+        componentUserRoleInfo.setAdmin(developers);
+        modifyAppInfoRequest.setComponentUserRoleInfo(componentUserRoleInfo);
+        log.info("[SystemInitializeService] [app:{}] create App by request: {}", appName, modifyAppInfoRequest);
         AppInfoDO appInfoDO = appWebService.save(modifyAppInfoRequest);
-        log.info("[SystemInitializeService] [app:{}] created app id: {}", appName, appInfoDO.getId());
+        log.info("[SystemInitializeService] [app:{}] create App successfully: {}", appName, appInfoDO);
 
         return appInfoDO;
     }

@@ -18,6 +18,7 @@ import tech.powerjob.common.request.WorkerQueryExecutorClusterReq;
 import tech.powerjob.common.response.AskResponse;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.common.utils.CollectionUtils;
+import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.common.utils.SegmentLock;
 import tech.powerjob.common.enhance.SafeRunnable;
 import tech.powerjob.worker.common.WorkerRuntime;
@@ -76,8 +77,6 @@ public abstract class HeavyTaskTracker extends TaskTracker {
      */
     private final SegmentLock segmentLock;
     private static final int UPDATE_CONCURRENCY = 4;
-
-    protected final AtomicBoolean destroyFlag = new AtomicBoolean(false);
 
     protected HeavyTaskTracker(ServerScheduleJobReq req, WorkerRuntime workerRuntime) {
         // 初始化成员变量
@@ -177,12 +176,10 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         TaskStatus nTaskStatus = TaskStatus.of(newStatus);
 
         int lockId = taskId.hashCode();
-        boolean acquired = false;
         try {
 
             // 阻塞获取锁
             segmentLock.lockInterruptible(lockId);
-            acquired = true;
             TaskBriefInfo taskBriefInfo = taskId2BriefInfo.getIfPresent(taskId);
 
             // 缓存中不存在，从数据库查
@@ -267,9 +264,7 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         } catch (Exception e) {
             log.warn("[TaskTracker-{}-{}] update task status failed.", instanceId, subInstanceId, e);
         } finally {
-            if (acquired) {
-                segmentLock.unlock(lockId);
-            }
+            segmentLock.unlock(lockId);
         }
     }
 
@@ -361,18 +356,11 @@ public abstract class HeavyTaskTracker extends TaskTracker {
      */
     @Override
     public void destroy() {
-        // 重试的实例 ID 不变，重复销毁会误伤新的 TaskTracker
-        if (!destroyFlag.compareAndSet(false, true)) {
-            log.warn("[TaskTracker-{}] This TaskTracker has been destroyed!", instanceId);
-            return;
-        }
 
         finished.set(true);
 
         Stopwatch sw = Stopwatch.createStarted();
-        // 0. 关闭线程池，线程完成手头的操作后会自行退出，不能使用 shutdownNow()
-        //    1) 任务正常结束时，destroy 方法就在 scheduledPool 的线程中执行，强行关闭会打断 destroy 的执行
-        //    2) 中断正在读写数据库文件的线程，会导致 H2 关闭整个数据库，影响该 worker 上的所有重量级任务 GitHub#1179
+        // 0. 开始关闭线程池，不能使用 shutdownNow()，因为 destroy 方法本身就在 scheduledPool 的线程中执行，强行关闭会打断 destroy 的执行。
         scheduledPool.shutdown();
 
         // 1. 通知 ProcessorTracker 释放资源
@@ -395,6 +383,12 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         HeavyTaskTrackerManager.removeTaskTracker(instanceId);
 
         log.info("[TaskTracker-{}] TaskTracker has left the world(using {}), bye~", instanceId, sw.stop());
+
+        // 4. 强制关闭线程池
+        if (!scheduledPool.isTerminated()) {
+            CommonUtils.executeIgnoreException(() -> scheduledPool.shutdownNow());
+        }
+
     }
 
     @Override
@@ -409,14 +403,8 @@ public abstract class HeavyTaskTracker extends TaskTracker {
      *
      * @param task                    需要被执行的任务
      * @param processorTrackerAddress ProcessorTracker的地址（IP:Port）
-     * @return 是否已派发
      */
-    protected boolean dispatchTask(TaskDO task, String processorTrackerAddress) {
-
-        // 任务已经结束（比如用户停止），不再派发。重试的实例 ID 不变，继续更新数据库会误改重试的任务
-        if (finished.get()) {
-            return false;
-        }
+    protected void dispatchTask(TaskDO task, String processorTrackerAddress) {
 
         // 1. 持久化，更新数据库（如果更新数据库失败，可能导致重复执行，先不处理）
         TaskDO updateEntity = new TaskDO();
@@ -426,7 +414,7 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         boolean success = taskPersistenceService.updateTask(instanceId, task.getTaskId(), updateEntity);
         if (!success) {
             log.warn("[TaskTracker-{}] dispatch task(taskId={},taskName={}) failed due to update task status failed.", instanceId, task.getTaskId(), task.getTaskName());
-            return false;
+            return;
         }
 
         // 2. 更新 ProcessorTrackerStatus 状态
@@ -434,15 +422,11 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         // 3. 初始化缓存
         taskId2BriefInfo.put(task.getTaskId(), new TaskBriefInfo(task.getTaskId(), TaskStatus.DISPATCH_SUCCESS_WORKER_UNCHECK, -1L));
 
-        // 4. 任务派发，更新数据库期间任务也可能结束，因此需要再次检查
-        if (finished.get()) {
-            return false;
-        }
+        // 4. 任务派发
         TaskTrackerStartTaskReq startTaskReq = new TaskTrackerStartTaskReq(instanceInfo, task, workerRuntime.getWorkerAddress());
         TransportUtils.ttStartPtTask(startTaskReq, processorTrackerAddress, workerRuntime.getTransporter());
 
         log.debug("[TaskTracker-{}] dispatch task(taskId={},taskName={}) successfully.", instanceId, task.getTaskId(), task.getTaskName());
-        return true;
     }
 
     /**
@@ -524,9 +508,8 @@ public abstract class HeavyTaskTracker extends TaskTracker {
                             ptAddress = availablePtIps.get(index.getAndIncrement() % availablePtIps.size());
                         }
                     }
-                    if (dispatchTask(task, ptAddress)) {
-                        realDispatchNum.increment();
-                    }
+                    dispatchTask(task, ptAddress);
+                    realDispatchNum.increment();
                 });
 
                 if (skipThisRound.get()) {

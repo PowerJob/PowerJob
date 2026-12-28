@@ -136,7 +136,7 @@ public class ContainerService {
             transportService.tell(workerInfo.getProtocol(), url, destroyRequest);
         });
 
-        log.info("[ContainerService] delete container id={}, sourceType={}.", container.getId(), container.getSourceType());
+        log.info("[ContainerService] delete container: {}.", container);
         // 软删除
         container.setStatus(SwitchableStatus.DELETED.getV());
         container.setGmtModified(new Date());
@@ -441,8 +441,7 @@ public class ContainerService {
 
                 return localFile;
             } catch (Throwable  t) {
-                // Transport/parser exceptions can contain credentials; keep them out of server logs.
-                log.error("[ContainerService] prepareJarFile failed for containerId={} ({})", container.getId(), t.getClass().getSimpleName());
+                log.error("[ContainerService] prepareJarFile failed for container: {}", container, t);
                 remote.sendText("SYSTEM: [ERROR] prepare jar file failed: " + ExceptionUtils.getStackTrace(t));
             } finally {
                 // 删除工作区数据

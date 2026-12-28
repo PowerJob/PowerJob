@@ -66,9 +66,7 @@ public class PowerJobRemoteEngine implements RemoteEngine {
 
     @Override
     public void close() throws IOException {
-        if (csInitializer != null) {
-            csInitializer.close();
-        }
+        csInitializer.close();
     }
 
     private static void reConfig(EngineConfig engineConfig) {

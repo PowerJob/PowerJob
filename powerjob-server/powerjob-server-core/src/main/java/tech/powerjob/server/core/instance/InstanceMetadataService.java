@@ -1,8 +1,6 @@
 package tech.powerjob.server.core.instance;
 
 import lombok.RequiredArgsConstructor;
-import tech.powerjob.server.common.constants.InstanceType;
-import tech.powerjob.server.core.service.impl.job.JobConverter;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
@@ -12,8 +10,8 @@ import com.google.common.cache.CacheBuilder;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import javax.annotation.Resource;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 
@@ -25,6 +23,7 @@ import java.util.concurrent.ExecutionException;
  */
 @Service
 @RequiredArgsConstructor
+@Transactional(readOnly = true)
 public class InstanceMetadataService implements InitializingBean {
 
     private final JobInfoRepository jobInfoRepository;
@@ -60,11 +59,7 @@ public class InstanceMetadataService implements InitializingBean {
             InstanceInfoDO instanceInfo = instanceInfoRepository.findByInstanceId(instanceId);
             if (instanceInfo != null) {
                 Optional<JobInfoDO> jobInfoOpt = jobInfoRepository.findById(instanceInfo.getJobId());
-                JobInfoDO definition = jobInfoOpt.orElseThrow(() -> new IllegalArgumentException("can't find JobInfo by jobId: " + instanceInfo.getJobId()));
-                if (instanceInfo.getWfInstanceId() != null || Integer.valueOf(InstanceType.WORKFLOW.getV()).equals(instanceInfo.getType())) {
-                    return JobConverter.convert2WorkflowJob(definition);
-                }
-                return definition;
+                return jobInfoOpt.orElseThrow(() -> new IllegalArgumentException("can't find JobInfo by jobId: " + instanceInfo.getJobId()));
             }
             throw new IllegalArgumentException("can't find Instance by instanceId: " + instanceId);
         });

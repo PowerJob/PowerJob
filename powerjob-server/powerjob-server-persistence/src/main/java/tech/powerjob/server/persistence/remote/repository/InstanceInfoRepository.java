@@ -28,11 +28,6 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
     @Query(value = "select count(*) from InstanceInfoDO where jobId = ?1 and status in ?2")
     long countByJobIdAndStatusIn(long jobId, List<Integer> status);
 
-    /**
-     * 判断该任务在指定的触发时间，是否存在处于对应状态的实例
-     */
-    boolean existsByJobIdAndStatusInAndExpectedTriggerTime(Long jobId, List<Integer> status, Long expectedTriggerTime);
-
     List<InstanceInfoDO> findByJobIdAndStatusIn(long jobId, List<Integer> status);
 
     /**
@@ -61,13 +56,13 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
      * @param taskTrackerAddress taskTracker 地址
      * @param result             结果
      * @param modifyTime         更新时间
-     * @param oldStatus          旧状态
      * @return 更新记录数量
      */
     @Transactional(rollbackOn = Exception.class)
     @Modifying
-    @Query(value = "update InstanceInfoDO set status = :status, actualTriggerTime = :actualTriggerTime, finishedTime = :finishedTime, taskTrackerAddress = :taskTrackerAddress, result = :result,  gmtModified = :modifyTime where instanceId = :instanceId and status = :oldStatus")
-    int update4TriggerFailed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("finishedTime") long finishedTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("result") String result, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus);
+    @CanIgnoreReturnValue
+    @Query(value = "update InstanceInfoDO set status = :status, actualTriggerTime = :actualTriggerTime, finishedTime = :finishedTime, taskTrackerAddress = :taskTrackerAddress, result = :result,  gmtModified = :modifyTime where instanceId = :instanceId")
+    int update4TriggerFailed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("finishedTime") long finishedTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("result") String result, @Param("modifyTime") Date modifyTime);
 
 
     /**
@@ -83,22 +78,10 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
      */
     @Transactional(rollbackOn = Exception.class)
     @Modifying
+    @CanIgnoreReturnValue
     @Query(value = "update InstanceInfoDO set status = :status,  actualTriggerTime = :actualTriggerTime, taskTrackerAddress = :taskTrackerAddress, gmtModified = :modifyTime where instanceId = :instanceId and status = :oldStatus")
     int update4TriggerSucceed(@Param("instanceId") long instanceId, @Param("status") int status, @Param("actualTriggerTime") long actualTriggerTime, @Param("taskTrackerAddress") String taskTrackerAddress, @Param("modifyTime") Date modifyTime, @Param("oldStatus") int oldStatus);
 
-    /**
-     * 重置已结束的任务实例，清空上一次执行的记录（重试专用）
-     *
-     * @param instanceId          任务实例ID，分布式唯一
-     * @param status              状态
-     * @param expectedTriggerTime 预计触发时间
-     * @param oldStatus           旧状态
-     * @return 更新记录数量
-     */
-    @Transactional(rollbackOn = Exception.class)
-    @Modifying
-    @Query(value = "update InstanceInfoDO set status = :status, expectedTriggerTime = :expectedTriggerTime, actualTriggerTime = null, finishedTime = null, taskTrackerAddress = null, result = null where instanceId = :instanceId and status = :oldStatus")
-    int update4Retry(@Param("instanceId") long instanceId, @Param("status") int status, @Param("expectedTriggerTime") long expectedTriggerTime, @Param("oldStatus") int oldStatus);
 
     @Transactional(rollbackOn = Exception.class)
     @Modifying
@@ -133,13 +116,11 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
     @Query(value = "select new tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo(i.appId,i.id,i.jobId,i.instanceId) from InstanceInfoDO i where i.appId in (:appIds) and i.status = :status and i.actualTriggerTime < :time")
     List<BriefInstanceInfo> selectBriefInfoByAppIdInAndStatusAndActualTriggerTimeLessThan(@Param("appIds") List<Long> appIds, @Param("status") int status, @Param("time") long time, Pageable pageable);
 
-    @Query(value = "select new tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo(i.appId,i.id,i.jobId,i.instanceId,i.runningTimes,i.wfInstanceId) from InstanceInfoDO i where i.appId in (:appIds) and i.status = :status and i.gmtModified < :time")
+    @Query(value = "select new tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo(i.appId,i.id,i.jobId,i.instanceId,i.runningTimes) from InstanceInfoDO i where i.appId in (:appIds) and i.status = :status and i.gmtModified < :time")
     List<BriefInstanceInfo> selectBriefInfoByAppIdInAndStatusAndGmtModifiedBefore(@Param("appIds") List<Long> appIds, @Param("status") int status, @Param("time") Date time, Pageable pageable);
 
 
     InstanceInfoDO findByInstanceId(long instanceId);
-
-    List<InstanceInfoDO> findByInstanceIdInAndStatusInAndGmtModifiedBefore(List<Long> instanceIds, List<Integer> status, Date time);
 
     /* --数据统计-- */
 
@@ -150,6 +131,30 @@ public interface InstanceInfoRepository extends JpaRepository<InstanceInfoDO, Lo
 
     @Query(value = "select distinct jobId from InstanceInfoDO where jobId in ?1 and status in ?2")
     List<Long> findByJobIdInAndStatusIn(List<Long> jobIds, List<Integer> status);
+
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: findByJobId
+     * @params [jobIds]
+     * @return java.util.List<java.lang.Long>
+     * @time 2025/7/21 9:14
+     */
+    @Query(value = "select id from InstanceInfoDO where jobId in ?1")
+    List<Long> findByJobIdList(List<Long> jobIds);
+
+    @Query(value = "select i from InstanceInfoDO i where i.jobId in ?1")
+    List<InstanceInfoDO> findInstanceInfoDOByJobIdList(List<Long> jobIds);
+    /**
+     * @描述		根据应用ID查询任务实例
+     * @author	ZhangYi
+     * @时间		2026年8月24日 16:21:55
+     * @param 	appIds	应用ID列表
+     * @param 	status	状态列表
+     * @return
+     */
+    @Query(value = "select i from InstanceInfoDO i where i.appId in ?1 and status in ?2")
+    List<InstanceInfoDO> findInstanceInfoDOByAppIdList(List<Long> appIds, List<Integer> status);
 
     /**
      * 删除历史数据，JPA自带的删除居然是根据ID循环删，2000条数据删了几秒，也太拉垮了吧...

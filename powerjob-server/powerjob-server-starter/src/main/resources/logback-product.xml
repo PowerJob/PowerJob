@@ -12,20 +12,30 @@
         Bug recording: Setting `~/logs`, is unable to create folder in user home directory,
         a folder with the name ~ is created in project folder.
     -->
-    <property name="LOG_PATH" value="${user.home}/powerjob/server/logs"/>
+    <property name="LOG_PATH" value="logs/"/>
 
     <!-- include other logback configs -->
     <include resource="logback-config/powerjob_monitor.xml"/>
-
+	<appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+		<encoder>
+			<pattern>%d{yyyy-MM-dd HH:mm:ss}|%thread|%-5level|%logger{35}-%L-- %msg%n</pattern>
+		</encoder>
+	</appender>
     <!-- Configuration for ERROR logs. All error logs will write twice. -->
     <appender name="ERROR_APPENDER" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>${LOG_PATH}/powerjob-server-error.log</file>
+        <file>${LOG_PATH}/powerjob-error.log</file>
+        <append>false</append>
         <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <FileNamePattern>${LOG_PATH}/powerjob-server-error.%d{yyyy-MM-dd}.log</FileNamePattern>
+            <FileNamePattern>${LOG_PATH}/powerjob-error.%d{yyyy-MM-dd}-%i.log</FileNamePattern>
             <MaxHistory>7</MaxHistory>
+            <cleanHistoryOnStart>false</cleanHistoryOnStart>
+			<totalSizeCap>1GB</totalSizeCap>
+			<timeBasedFileNamingAndTriggeringPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP">
+				<MaxFileSize>512MB</MaxFileSize>
+			</timeBasedFileNamingAndTriggeringPolicy>
         </rollingPolicy>
         <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
-            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{20} - %msg%n</pattern>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS}|[%thread]|%-5level|%logger{35}-%L -- %msg%n</pattern>
             <charset>UTF-8</charset>
         </encoder>
         <filter class="ch.qos.logback.classic.filter.LevelFilter">
@@ -34,45 +44,39 @@
             <onMismatch>DENY</onMismatch>
         </filter>
     </appender>
-    <!-- End of configuration for ERROR logs. -->
 
-    <!-- Configuration for Web services. -->
-    <appender name="WEB_LOG_APPENDER" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>${LOG_PATH}/powerjob-server-web.log</file>
-        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <FileNamePattern>${LOG_PATH}/powerjob-server-web.%d{yyyy-MM-dd}.log</FileNamePattern>
-            <MaxHistory>7</MaxHistory>
-        </rollingPolicy>
-        <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
-            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level - %msg%n</pattern>
-            <charset>UTF-8</charset>
-        </encoder>
-        <append>true</append>
-    </appender>
-    <logger name="WEB_LOG" level="INFO" additivity="false">
-        <appender-ref ref="WEB_LOG_APPENDER"/>
-    </logger>
-    <!-- End of configuration for Web services. -->
-
-    <!-- Configuration for system logs. -->
     <appender name="DEFAULT_APPENDER" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>${LOG_PATH}/powerjob-server-application.log</file>
+        <file>${LOG_PATH}/powerjob-all.log</file>
+        <append>false</append>
         <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <FileNamePattern>${LOG_PATH}/powerjob-server-application.%d{yyyy-MM-dd}.log</FileNamePattern>
+            <FileNamePattern>${LOG_PATH}/powerjob-all.%d{yyyy-MM-dd}-%i.log</FileNamePattern>
             <MaxHistory>7</MaxHistory>
+            <cleanHistoryOnStart>false</cleanHistoryOnStart>
+			<totalSizeCap>1GB</totalSizeCap>
+			<timeBasedFileNamingAndTriggeringPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP">
+				<MaxFileSize>512MB</MaxFileSize>
+			</timeBasedFileNamingAndTriggeringPolicy>
         </rollingPolicy>
         <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
-            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{20} - %msg%n</pattern>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS}|[%thread]|%-5level|%logger{35}-%L -- %msg%n</pattern>
             <charset>UTF-8</charset>
         </encoder>
-        <append>true</append>
     </appender>
-    <!-- End of configuration for system logs. -->
-
-    <root level="INFO">
+    
+	<appender name ="ASYNC_APPENDER" class= "ch.qos.logback.classic.AsyncAppender">
+	<!-- 不丢失日志.默认的,如果队列的80%已满,则会丢弃TRACT、DEBUG、INFO级别的日志 -->
+		<discardingThreshold >0</discardingThreshold>
+	<!-- 更改默认的队列的深度,该值会影响性能.默认值为256 -->
+		<queueSize>512</queueSize>
+	<!-- 添加附加的appender,最多只能添加一个 -->
+		<appender-ref ref ="DEFAULT_APPENDER"/>
+	</appender>
+	<logger name="com" level="ERROR" additivity="false">
+		<appender-ref ref="ERROR_APPENDER" />
+	</logger>
+	<root level="INFO">
         <appender-ref ref="CONSOLE"/>
-        <appender-ref ref="DEFAULT_APPENDER"/>
+        <appender-ref ref="ASYNC_APPENDER"/>
         <appender-ref ref="ERROR_APPENDER"/>
-    </root>
-
+	</root>
 </configuration>

@@ -30,8 +30,6 @@ import tech.powerjob.worker.pojo.model.InstanceInfo;
 import tech.powerjob.worker.pojo.request.ProcessorReportTaskStatusReq;
 
 import java.util.*;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
 
 /**
  * Processor 执行器
@@ -140,8 +138,9 @@ public class HeavyProcessorRunnable implements Runnable {
         Stopwatch stopwatch = Stopwatch.createStarted();
         log.debug("[ProcessorRunnable-{}] the last task(taskId={}) start to process.", instanceId, taskId);
 
+        TaskPersistenceService taskPersistenceService = Optional.ofNullable(PersistenceServiceManager.fetchTaskPersistenceService(instanceId)).orElse(workerRuntime.getTaskPersistenceService());
+        List<TaskResult> taskResults = taskPersistenceService.getAllTaskResult(instanceId, task.getSubInstanceId());
         try {
-            List<TaskResult> taskResults = queryAllTaskResult(instanceId);
             switch (executeType) {
                 case BROADCAST:
 
@@ -173,17 +172,6 @@ public class HeavyProcessorRunnable implements Runnable {
         reportStatus(status, suit(processResult.getMsg()), null, taskContext.getWorkflowContext().getAppendedContextData());
 
         log.info("[ProcessorRunnable-{}] the last task execute successfully, using time: {}", instanceId, stopwatch);
-    }
-
-    /**
-     * 查询全部子任务的执行结果
-     * 停止任务时会中断当前线程，而中断正在读写数据库文件的线程，会导致 H2 关闭整个数据库，影响该 worker 上的所有重量级任务，因此由单独的线程查询 GitHub#1179
-     */
-    private List<TaskResult> queryAllTaskResult(Long instanceId) throws InterruptedException, ExecutionException {
-        TaskPersistenceService taskPersistenceService = Optional.ofNullable(PersistenceServiceManager.fetchTaskPersistenceService(instanceId)).orElse(workerRuntime.getTaskPersistenceService());
-        FutureTask<List<TaskResult>> query = new FutureTask<>(() -> taskPersistenceService.getAllTaskResult(instanceId, task.getSubInstanceId()));
-        new Thread(query, "powerjob-last-task-query-" + instanceId).start();
-        return query.get();
     }
 
     /**

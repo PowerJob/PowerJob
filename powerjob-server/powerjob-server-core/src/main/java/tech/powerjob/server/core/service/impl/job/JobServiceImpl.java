@@ -1,15 +1,25 @@
 package tech.powerjob.server.core.service.impl.job;
 
-import com.alibaba.fastjson.JSON;
-import com.alibaba.fastjson.JSONObject;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import java.util.Collections;
+import java.util.Date;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
 import org.springframework.beans.BeanUtils;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
+
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.PowerQuery;
 import tech.powerjob.common.enums.InstanceStatus;
+import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.model.AlarmConfig;
@@ -19,7 +29,6 @@ import tech.powerjob.common.request.http.SaveJobInfoRequest;
 import tech.powerjob.common.response.JobInfoDTO;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.server.common.SJ;
-import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.server.common.timewheel.holder.InstanceTimeWheelService;
 import tech.powerjob.server.core.DispatchService;
 import tech.powerjob.server.core.instance.InstanceService;
@@ -32,11 +41,6 @@ import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository
 import tech.powerjob.server.persistence.remote.repository.JobInfoRepository;
 import tech.powerjob.server.remote.server.redirector.DesignateServer;
 
-import java.util.Date;
-import java.util.List;
-import java.util.Optional;
-import java.util.stream.Collectors;
-
 /**
  * JobServiceImpl
  *
@@ -46,6 +50,7 @@ import java.util.stream.Collectors;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@Transactional
 public class JobServiceImpl implements JobService {
 
     private final InstanceService instanceService;
@@ -72,7 +77,6 @@ public class JobServiceImpl implements JobService {
         JobInfoDO jobInfoDO;
         if (request.getId() != null) {
             jobInfoDO = jobInfoRepository.findById(request.getId()).orElseThrow(() -> new IllegalArgumentException("can't find job by jobId: " + request.getId()));
-            requireNotDeleted(jobInfoDO);
         } else {
             jobInfoDO = new JobInfoDO();
         }
@@ -164,6 +168,18 @@ public class JobServiceImpl implements JobService {
     public List<JobInfoDTO> fetchAllJob(Long appId) {
         return jobInfoRepository.findByAppId(appId).stream().map(JobConverter::convertJobInfoDO2JobInfoDTO).collect(Collectors.toList());
     }
+    @Override
+    public List<JobInfoDTO> fetchAllJob(List<Long> appIds, List<Integer> status) {
+    	return jobInfoRepository.findByAppIds(appIds,status).stream().map(JobConverter::convertJobInfoDO2JobInfoDTO).collect(Collectors.toList());
+    }
+    @Override
+    public List<InstanceInfoDO> fetchAllInstance(List<Long> appIds, List<Integer> status) {
+    	return instanceInfoRepository.findInstanceInfoDOByAppIdList(appIds,status);
+    }
+    @Override
+    public void deleteInstance(Long instanceId) {
+		instanceInfoRepository.deleteById(instanceId);
+	}
 
     @Override
     public List<JobInfoDTO> queryJob(PowerQuery powerQuery) {
@@ -171,7 +187,40 @@ public class JobServiceImpl implements JobService {
         return jobInfoRepository.findAll(specification).stream().map(JobConverter::convertJobInfoDO2JobInfoDTO).collect(Collectors.toList());
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: queryJobByIdList
+     * @params [jobIdList]
+     * @return java.util.List<tech.powerjob.common.response.JobInfoDTO>
+     * @time 2025/7/21 11:49
+     */
+    @Override
+    public List<JobInfoDTO> queryJobByIdList(List<Long> jobIdList) {
+        return jobInfoRepository.findByIdIn(jobIdList).stream().map(JobConverter::convertJobInfoDO2JobInfoDTO).collect(Collectors.toList());
+    }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: queryJobByNameList
+     * @params [nameList]
+     * @return java.util.List<tech.powerjob.common.response.JobInfoDTO>
+     * @time 2025/11/20 11:47
+     */
+    @Override
+    public List<JobInfoDTO> queryJobByNameList(List<String> nameList) {
+        return jobInfoRepository.findByNameIn(nameList).stream().map(JobConverter::convertJobInfoDO2JobInfoDTO).collect(Collectors.toList());
+    }
+
+    /**
+     * 手动立即运行某个任务
+     *
+     * @param jobId          任务ID
+     * @param instanceParams 任务实例参数（仅 OpenAPI 存在）
+     * @param delay          延迟时间，单位 毫秒
+     * @return 任务实例ID
+     */
     @Override
     @DesignateServer
     public long runJob(Long appId, RunJobRequest runJobRequest) {
@@ -179,10 +228,10 @@ public class JobServiceImpl implements JobService {
         String instanceParams = runJobRequest.getInstanceParams();
         String outerKey = runJobRequest.getOuterKey();
         long delay = runJobRequest.getDelay() == null ? 0 : runJobRequest.getDelay();
-
         JobInfoDO jobInfo = jobInfoRepository.findById(jobId).orElseThrow(() -> new IllegalArgumentException("can't find job by id:" + jobId));
+        // 立即运行任务时，先启用任务（如果任务被禁用的话）
+        enableJob(jobId);
 
-        requireNotDeleted(jobInfo);
         log.info("[Job-{}] try to run job in app[{}], instanceParams={},delay={} ms,outerKey={}", jobInfo.getId(), appId, instanceParams, delay, outerKey);
 
         final InstanceInfoDO instanceInfo = instanceService.create(jobInfo.getId(), jobInfo.getAppId(), jobInfo.getJobParams(),
@@ -245,7 +294,6 @@ public class JobServiceImpl implements JobService {
     public void enableJob(Long jobId) {
         JobInfoDO jobInfoDO = jobInfoRepository.findById(jobId).orElseThrow(() -> new IllegalArgumentException("can't find job by jobId:" + jobId));
 
-        requireNotDeleted(jobInfoDO);
         jobInfoDO.setStatus(SwitchableStatus.ENABLE.getV());
         calculateNextTriggerTime(jobInfoDO);
 
@@ -264,12 +312,13 @@ public class JobServiceImpl implements JobService {
             throw new IllegalArgumentException("can't find job by jobId:" + jobId);
         }
         JobInfoDO jobInfoDO = jobInfoOPT.get();
-        if (status != SwitchableStatus.DELETED) {
-            requireNotDeleted(jobInfoDO);
-        }
         jobInfoDO.setStatus(status.getV());
         jobInfoDO.setGmtModified(new Date());
         jobInfoRepository.saveAndFlush(jobInfoDO);
+        // author:wzt 删除任务，源码为软删除，修改为删库
+        if (status.equals(SwitchableStatus.DELETED)) {
+            jobInfoRepository.delete(jobInfoDO);
+        }
 
         // 2. 关闭秒级任务
         if (!TimeExpressionType.FREQUENT_TYPES.contains(jobInfoDO.getTimeExpressionType())) {
@@ -290,11 +339,11 @@ public class JobServiceImpl implements JobService {
                 // ignore exception
             }
         });
-    }
 
-    private void requireNotDeleted(JobInfoDO job) {
-        if (Integer.valueOf(SwitchableStatus.DELETED.getV()).equals(job.getStatus())) {
-            throw new PowerJobException("Cannot modify or run a deleted job");
+        // author:wzt 删除任务时，删除任务对应的任务实例
+        if (status.equals(SwitchableStatus.DELETED)) {
+            List<Long> instanceIdList = instanceInfoRepository.findByJobIdList(Collections.singletonList(jobId));
+            instanceInfoRepository.deleteAllById(instanceIdList);
         }
     }
 
@@ -305,8 +354,7 @@ public class JobServiceImpl implements JobService {
             jobInfo.setNextTriggerTime(null);
         } else {
             LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
-            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(jobInfo.getTimeExpressionType()), jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd(),
-                    triggerTime -> jobInfo.getId() != null && instanceInfoRepository.existsByJobIdAndStatusInAndExpectedTriggerTime(jobInfo.getId(), InstanceStatus.GENERALIZED_RUNNING_STATUS, triggerTime));
+            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(jobInfo.getTimeExpressionType()), jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
             jobInfo.setNextTriggerTime(nextValidTime);
         }
         // 重写最后修改时间

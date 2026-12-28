@@ -15,18 +15,40 @@ See the License for the specific language governing permissions and
 limitations under the License.
  */
 
-import tech.powerjob.common.PowerJobDKey;
-import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.tuple.Pair;
+import static java.util.Collections.emptyList;
 
 import java.io.IOException;
-import java.net.*;
-import java.util.*;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.UnknownHostException;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.Enumeration;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 
-import static java.util.Collections.emptyList;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.tuple.Pair;
+
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Queues;
+
+import lombok.extern.slf4j.Slf4j;
+import tech.powerjob.common.PowerJobDKey;
 
 /**
  * IP and Port Helper for RPC
@@ -48,6 +70,10 @@ public class NetUtils {
     private static volatile InetAddress LOCAL_ADDRESS = null;
     private static final Pattern IP_PATTERN = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3,5}$");
     private static final String ANY_HOST_VALUE = "0.0.0.0";
+	/**
+	 * 描述: 匹配网卡名称的正则表达式
+	 */
+	public static final String NETWORK_REGEX = "^(ens|eno|vbr|enp|enx|eth|em|wl|ww).*";
 
     private NetUtils() {
     }
@@ -76,9 +102,214 @@ public class NetUtils {
      *
      * @return 本机 IP 地址
      */
-    public static String getLocalHost() {
-        return getLocalHostWithNetworkInterfaceChecker(null);
-    }
+//    public static String getLocalHost() {
+//        return getLocalHostWithNetworkInterfaceChecker(null);
+//    }
+
+    /**
+	 * 描述: 获取本地IPv4地址
+	 * @author ZhangYi
+	 * @date 2019-06-20 14:43:34
+	 * @return
+	 * @throws SocketException
+	 */
+	public static String getLocalHost() {
+		return getLocalHost(false);
+	}
+	/**
+	 * @描述		获取本地IP
+	 * @author	ZhangYi
+	 * @时间		2026年7月21日 13:07:53
+	 * @param 	ipv6 IP类型(true:ipv6,false:ipv4)
+	 * @return
+	 */
+	public static String getLocalHost(boolean ipv6) {
+		String local = ipv6?"::1":"127.0.0.1";
+		// 网卡名称
+		String netname = System.getProperty("network.name");
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getenv("network.name");
+		}
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getProperty("NETWORK_NAME");
+		}
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getenv("NETWORK_NAME");
+		}
+		if (StringUtils.isNotBlank(netname)) {
+			netname = netname.trim();
+		}
+		try {
+			List<String> locals = ipv6?getLocalIPv6Host(netname):getLocalIPv4Host(netname);
+			if (ObjectUtils.isNotEmpty(locals)) {
+				local = locals.get(0);
+			}
+			log.info("----->NETWORK ADDRS:" + com.google.common.base.Joiner.on(",").join(locals));
+		} catch (SocketException e) {
+			log.error("--Get local host Error!", e);
+		}
+		log.info("----->SYSTEM NETWORK HOST:" + local);
+		return local;
+	}
+	/**
+	 * 描述: 获取本地所有IP
+	 * @since 1.0.8
+	 * @author ZhangYi
+	 * @date 2019-06-20 14:43:34
+	 * @return
+	 * @throws SocketException
+	 */
+	public static List<String> getLocalAllHost() throws SocketException {
+		// 网卡名称
+		String netname = System.getProperty("network.name");
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getenv("network.name");
+		}
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getProperty("NETWORK_NAME");
+		}
+		if (StringUtils.isBlank(netname)) {
+			netname = System.getenv("NETWORK_NAME");
+		}
+		if (StringUtils.isNotBlank(netname)) {
+			netname = netname.trim();
+		}
+		return getLocalIPv4Host(netname);
+	}
+	/**
+	 * @描述		获取本地所有IPv6地址
+	 * @author	ZhangYi
+	 * @时间		2026年7月21日 11:04:45
+	 * @return
+	 * @throws SocketException
+	 */
+	public static List<String> getLocalIPv6Host(String netname) throws SocketException {
+		Deque<String> locals = Queues.newArrayDeque();
+		Map<InterfaceAddress, NetworkInterface> networks = networks(true);
+		for (Map.Entry<InterfaceAddress, NetworkInterface> entry : networks.entrySet()) {
+			InterfaceAddress interfaces = entry.getKey();//获取网卡地址
+			NetworkInterface network = entry.getValue();//获取网卡信息
+			String host = null;
+			if (interfaces == null || interfaces.getAddress() == null || StringUtils.isBlank(host = interfaces.getAddress().getHostAddress())) {
+				continue;
+			}
+			try {
+				if (network.isLoopback() || network.isVirtual()||network.getDisplayName().contains("Virtual")) {
+					continue;
+				}
+			} catch (SocketException e) {}
+			log.info("--->>>host:{},name:{},displayName:{}", host, network.getName(), network.getDisplayName());
+			String[] splits = host.split("\\:");
+			if (splits.length != 8) {
+				continue;
+			}
+			if (StringUtils.isNotBlank(network.getDisplayName()) && (network.getDisplayName().toLowerCase().contains("loopback")||network.getDisplayName().toLowerCase().contains("lo"))) {
+				continue;
+			}
+			if (StringUtils.isNotBlank(netname) && !"null".equalsIgnoreCase(netname) && (netname.equalsIgnoreCase(network.getName()) || netname.equalsIgnoreCase(network.getDisplayName()))) {
+				locals.addFirst(host);
+				break;
+			}else if(network.getName()!=null && network.getName().toLowerCase().matches(NETWORK_REGEX)||network.getDisplayName()!=null && network.getDisplayName().toLowerCase().matches(NETWORK_REGEX)){
+				locals.addFirst(host);
+            }else{
+            	locals.add(host);
+            }
+		}
+		if (ObjectUtils.isEmpty(locals)) {
+			locals.add("0:0:0:0:0:0:0:1");
+		}
+		return Lists.newArrayList(locals);
+	}
+	/**
+	 * @描述		获取本地所有IPv4地址
+	 * @author	ZhangYi
+	 * @时间		2026年7月21日 11:04:45
+	 * @return
+	 * @throws SocketException
+	 */
+	public static List<String> getLocalIPv4Host(String netname) throws SocketException {
+		Deque<String> locals = Queues.newArrayDeque();
+		Map<InterfaceAddress, NetworkInterface> networks = networks(false);
+		for (Map.Entry<InterfaceAddress, NetworkInterface> entry : networks.entrySet()) {
+			InterfaceAddress interfaces = entry.getKey();//获取网卡地址
+			NetworkInterface network = entry.getValue();//获取网卡信息
+			String host = interfaces.getAddress()==null?null:interfaces.getAddress().getHostAddress();
+			String broadcast = null;
+			if (interfaces == null || interfaces.getAddress() == null || interfaces.getBroadcast() == null || StringUtils.isBlank(host = interfaces.getAddress().getHostAddress()) || StringUtils.isBlank(broadcast = interfaces.getBroadcast().getHostAddress())) {
+				continue;
+			}
+			try {
+				if (network.isLoopback() || network.isVirtual()||network.getDisplayName().contains("Virtual")) {
+					continue;
+				}
+			} catch (SocketException e) {}
+			log.info("--->>>host:{},broadcast:{},name:{},displayName:{}", host, broadcast, network.getName(), network.getDisplayName());
+			String[] splits = host.split("\\.");
+			if (splits.length != 4) {
+				continue;
+			}
+//			if (!(host.startsWith("192.168") || host.startsWith("172.") && Integer.valueOf(splits[1]) >= 16 && Integer.valueOf(splits[1]) <= 31 || host.startsWith("10.") && Integer.valueOf(splits[1]) >= 0 && Integer.valueOf(splits[1]) <= 255)) {
+//				//局域网IP地址段：192.168.x.x、172.16.x.x-172.31.x.x、10.x.x.x
+//				continue;
+//			}
+			if (host.endsWith(".0") || host.endsWith(".1") || host.endsWith(".255") || host.endsWith(".254")) {
+				continue;
+			}
+			if (StringUtils.isNotBlank(network.getDisplayName()) && (network.getDisplayName().toLowerCase().contains("loopback")||network.getDisplayName().toLowerCase().contains("lo"))) {
+				continue;
+			}
+			if (StringUtils.isNotBlank(netname) && !"null".equalsIgnoreCase(netname) && (netname.equalsIgnoreCase(network.getName()) || netname.equalsIgnoreCase(network.getDisplayName()))) {
+				locals.addFirst(host);
+				break;
+			}else if(network.getName()!=null && network.getName().toLowerCase().matches(NETWORK_REGEX)||network.getDisplayName()!=null && network.getDisplayName().toLowerCase().matches(NETWORK_REGEX)){
+				locals.addFirst(host);
+            }else{
+            	locals.add(host);
+            }
+		}
+		if (ObjectUtils.isEmpty(locals)) {
+			locals.add("127.0.0.1");
+		}
+		return Lists.newArrayList(locals);
+	}
+
+	/**
+	 * 
+	 * 描述: 获取主机所有地址对应网卡信息
+	 * 
+	 * @author ZhangYi
+	 * @date 2019-06-20 14:44:07
+	 * @param ipv6 IP类型(true:ipv6,false:ipv4)
+	 * @return
+	 */
+	public static Map<InterfaceAddress, NetworkInterface> networks(boolean ipv6) {
+		Map<InterfaceAddress, NetworkInterface> networks = Maps.newHashMap();
+		try {
+			Enumeration<NetworkInterface> networkInterfaces = NetworkInterface.getNetworkInterfaces();
+			while (networkInterfaces.hasMoreElements()) {
+				NetworkInterface network = networkInterfaces.nextElement();
+				List<InterfaceAddress> inetfAddresses = network.getInterfaceAddresses();
+				for (InterfaceAddress interfaceAddress : inetfAddresses) {
+					InetAddress inetAddress = interfaceAddress.getAddress();
+					if (inetAddress == null) {
+						continue;
+					}
+					if (ipv6 && (inetAddress instanceof Inet4Address)) {
+						continue;
+					}
+					if (!ipv6 && (inetAddress instanceof Inet6Address)) {
+						continue;
+					}
+					String host = inetAddress.getHostAddress();
+					networks.put(interfaceAddress, network);
+					log.info("host:{},name:{},displayName:{},Loopback:{},PointToPoint:{},Up:{},Virtual:{},Index:{},MTU:{}", host, network.getName(), network.getDisplayName(), network.isLoopback(), network.isPointToPoint(), network.isUp(), network.isVirtual(), network.getIndex(), network.getMTU());
+				}
+			}
+		} catch (SocketException e) {
+			log.error("--Get networks Error!", e);
+		}
+		return networks;
+	}
 
     public static String getLocalHostWithNetworkInterfaceChecker(NetworkInterfaceChecker networkInterfaceChecker) {
         if (HOST_ADDRESS != null) {

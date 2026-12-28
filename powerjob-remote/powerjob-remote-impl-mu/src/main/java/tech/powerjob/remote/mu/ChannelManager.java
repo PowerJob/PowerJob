@@ -35,7 +35,7 @@ public class ChannelManager {
         
         // Remove channel when it becomes inactive
         channel.closeFuture().addListener(future -> {
-            workerChannels.remove(key, channel);
+            workerChannels.remove(key);
             log.info("[ChannelManager] Removed inactive worker channel: {}", key);
         });
     }
@@ -71,11 +71,8 @@ public class ChannelManager {
         Class<?> responseType = requestResponseTypes.remove(requestId);
         
         if (future != null) {
-            try {
-                future.complete(convertResponse(response, responseType));
-            } catch (Exception e) {
-                future.completeExceptionally(e);
-            }
+            Object convertedResponse = convertResponse(response, responseType);
+            future.complete(convertedResponse);
         } else {
             log.warn("[ChannelManager] No pending request found for ID: {}", requestId);
         }

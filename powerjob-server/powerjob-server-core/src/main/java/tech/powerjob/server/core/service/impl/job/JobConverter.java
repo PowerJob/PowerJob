@@ -8,7 +8,6 @@ import tech.powerjob.common.enums.DispatchStrategy;
 import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.enums.ProcessorType;
 import tech.powerjob.common.enums.TimeExpressionType;
-import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.common.model.AlarmConfig;
 import tech.powerjob.common.model.JobAdvancedRuntimeConfig;
 import tech.powerjob.common.model.LifeCycle;
@@ -32,7 +31,6 @@ public class JobConverter {
     public static SaveJobInfoRequest convertJobInfoDO2SaveJobInfoRequest(JobInfoDO jobInfoDO) {
         SaveJobInfoRequest saveJobInfoRequest = new SaveJobInfoRequest();
         BeanUtils.copyProperties(jobInfoDO, saveJobInfoRequest);
-        saveJobInfoRequest.setEnable(Integer.valueOf(SwitchableStatus.ENABLE.getV()).equals(jobInfoDO.getStatus()));
         saveJobInfoRequest.setTimeExpressionType(TimeExpressionType.of(jobInfoDO.getTimeExpressionType()));
         saveJobInfoRequest.setExecuteType(ExecuteType.of(jobInfoDO.getExecuteType()));
         saveJobInfoRequest.setProcessorType(ProcessorType.of(jobInfoDO.getProcessorType()));
@@ -62,17 +60,6 @@ public class JobConverter {
             jobInfoDTO.setAdvancedRuntimeConfig(JSON.parseObject(jobInfoDO.getAdvancedRuntimeConfig(), JobAdvancedRuntimeConfig.class));
         }
         return jobInfoDTO;
-    }
-
-    /**
-     * 转换为工作流任务（返回副本，不修改原有的任务定义）
-     * 工作流中的任务由工作流驱动，需要洗去自身的时间表达式类型，否则固定频率的任务会被当作秒级任务执行，永远无法结束
-     */
-    public static JobInfoDO convert2WorkflowJob(JobInfoDO jobInfoDO) {
-        JobInfoDO workflowJob = new JobInfoDO();
-        BeanUtils.copyProperties(jobInfoDO, workflowJob);
-        workflowJob.setTimeExpressionType(TimeExpressionType.WORKFLOW.getV());
-        return workflowJob;
     }
 
 }

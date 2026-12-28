@@ -1,22 +1,39 @@
 package tech.powerjob.server.openapi;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.springframework.web.bind.annotation.*;
 import tech.powerjob.client.module.AppAuthRequest;
 import tech.powerjob.client.module.AppAuthResult;
 import tech.powerjob.common.OpenAPIConstant;
 import tech.powerjob.common.enums.ErrorCodes;
 import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.exception.PowerJobException;
+import tech.powerjob.common.model.JobIdListInfo;
+import tech.powerjob.common.model.RetryInstanceListInfo;
+import tech.powerjob.common.model.RunJobIdListInfo;
+import tech.powerjob.common.model.SaveJobListInfo;
 import tech.powerjob.common.request.http.RunJobRequest;
 import tech.powerjob.common.request.http.SaveJobInfoRequest;
 import tech.powerjob.common.request.http.SaveWorkflowNodeRequest;
 import tech.powerjob.common.request.http.SaveWorkflowRequest;
 import tech.powerjob.common.request.query.InstancePageQuery;
 import tech.powerjob.common.request.query.JobInfoQuery;
-import tech.powerjob.common.response.*;
+import tech.powerjob.common.response.InstanceInfoDTO;
+import tech.powerjob.common.response.JobInfoDTO;
+import tech.powerjob.common.response.PageResult;
+import tech.powerjob.common.response.PowerResultDTO;
+import tech.powerjob.common.response.ResultDTO;
+import tech.powerjob.common.response.WorkflowInstanceInfoDTO;
 import tech.powerjob.server.core.instance.InstanceService;
 import tech.powerjob.server.core.service.AppInfoService;
 import tech.powerjob.server.core.service.CacheService;
@@ -27,8 +44,6 @@ import tech.powerjob.server.openapi.security.OpenApiSecurityService;
 import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowNodeInfoDO;
 import tech.powerjob.server.web.response.WorkflowInfoVO;
-
-import java.util.List;
 
 /**
  * 开放接口（OpenAPI）控制器，对接 oms-client
@@ -77,7 +92,7 @@ public class OpenAPIController {
             return f;
         } catch (Throwable t) {
 
-            log.error("[OpenAPIController] authentication failed ({})", t.getClass().getSimpleName());
+            log.error("[OpenAPIController] auth failed for request: {}", appAuthRequest, t);
 
             PowerResultDTO<AppAuthResult> f = PowerResultDTO.f(ExceptionUtils.getMessage(t));
             f.setCode(ErrorCodes.SYSTEM_UNKNOWN_ERROR.getCode());
@@ -95,6 +110,37 @@ public class OpenAPIController {
         return ResultDTO.success(jobService.saveJob(request));
     }
 
+    @PostMapping(OpenAPIConstant.SAVE_JOB_LIST)
+    public ResultDTO<List<SaveJobInfoRequest>> saveJobList(@RequestBody SaveJobListInfo saveJobListInfo) {
+        List<SaveJobInfoRequest> requestList = new ArrayList<>();
+        List<String> errorList = new ArrayList<>();
+        int batchSize = 20;
+        List<SaveJobInfoRequest> allRequests = saveJobListInfo.getRequestList();
+        for (int i = 0; i < allRequests.size(); i += batchSize) {
+            List<SaveJobInfoRequest> batch = allRequests.subList(i, Math.min(i + batchSize, allRequests.size()));
+            batch.parallelStream().forEach(request -> {
+                try {
+                    Long jobId = jobService.saveJob(request);
+                    Thread.sleep(1);
+                    request.setId(jobId);
+                    synchronized (requestList) {
+                        requestList.add(request);
+                    }
+                } catch (Exception e) {
+                    String errorMsg = "Job save failed for request: " + request + ", error: " + e.getMessage();
+                    log.error(errorMsg, e);
+                    synchronized (errorList) {
+                        errorList.add(errorMsg);
+                    }
+                }
+            });
+        }
+        if (!errorList.isEmpty()) {
+            return ResultDTO.failed("部分任务保存失败: " + String.join("; ", errorList));
+        }
+        return ResultDTO.success(requestList);
+    }
+
     @PostMapping(OpenAPIConstant.COPY_JOB)
     public ResultDTO<Long> copyJob(Long jobId) {
         return ResultDTO.success(jobService.copyJob(jobId).getId());
@@ -104,6 +150,19 @@ public class OpenAPIController {
     public ResultDTO<SaveJobInfoRequest> exportJob(Long jobId, Long appId) {
         checkJobIdValid(jobId, appId);
         return ResultDTO.success(jobService.exportJob(jobId));
+    }
+
+
+    @PostMapping(OpenAPIConstant.EXPORT_JOB_LIST)
+    public ResultDTO<List<SaveJobInfoRequest>> exportJobList(@RequestBody JobIdListInfo jobIdInfo) {
+        List<SaveJobInfoRequest> saveJobInfoRequestList = new ArrayList<>();
+        jobIdInfo.getJobIdList().forEach((jobId) -> {
+            checkJobIdValid(jobId, jobIdInfo.getAppId());
+            SaveJobInfoRequest saveJobInfoRequest = jobService.exportJob(jobId);
+            saveJobInfoRequestList.add(saveJobInfoRequest);
+        });
+
+        return ResultDTO.success(saveJobInfoRequestList);
     }
 
     @PostMapping(OpenAPIConstant.FETCH_JOB)
@@ -122,6 +181,24 @@ public class OpenAPIController {
         return ResultDTO.success(jobService.queryJob(powerQuery));
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: queryJobByIdList
+     * @params [jobIdList]
+     * @return tech.powerjob.common.response.ResultDTO<java.util.List < tech.powerjob.common.response.JobInfoDTO>>
+     * @time 2025/7/21 11:48
+     */
+    @PostMapping(OpenAPIConstant.QUERY_JOB_BY_ID_LIST)
+    public ResultDTO<List<JobInfoDTO>> queryJobByIdList(@RequestBody List<Long> jobIdList) {
+        return ResultDTO.success(jobService.queryJobByIdList(jobIdList));
+    }
+
+    @PostMapping(OpenAPIConstant.QUERY_JOB_BY_NAME_LIST)
+    public ResultDTO<List<JobInfoDTO>> queryJobByNameList(@RequestBody List<String> jobNameList) {
+        return ResultDTO.success(jobService.queryJobByNameList(jobNameList));
+    }
+
     @PostMapping(OpenAPIConstant.DELETE_JOB)
     public ResultDTO<Void> deleteJob(Long jobId, Long appId) {
         checkJobIdValid(jobId, appId);
@@ -129,10 +206,80 @@ public class OpenAPIController {
         return ResultDTO.success(null);
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: deleteJobList
+     * @params [jobIdList, appId]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 11:53
+     */
+    @PostMapping(OpenAPIConstant.DELETE_JOB_LIST)
+//    public ResultDTO<Void> deleteJobList(@RequestBody JobIdListInfo jobIdInfo) {
+//        jobIdInfo.getJobIdList().parallelStream().forEach((jobId) -> {
+//            checkJobIdValid(jobId, jobIdInfo.getAppId());
+//            jobService.deleteJob(jobId);
+//        });
+//        return ResultDTO.success(null);
+//    }
+
+    public ResultDTO<Void> deleteJobList(@RequestBody JobIdListInfo jobIdInfo) {
+        int batchSize = 20;
+        List<Long> jobIdList = jobIdInfo.getJobIdList();
+        for (int i = 0; i < jobIdList.size(); i += batchSize) {
+            List<Long> batch = jobIdList.subList(i, Math.min(i + batchSize, jobIdList.size()));
+            batch.parallelStream().forEach(jobId -> {
+                checkJobIdValid(jobId, jobIdInfo.getAppId());
+                jobService.deleteJob(jobId);
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        }
+        return ResultDTO.success(null);
+    }
+
     @PostMapping(OpenAPIConstant.DISABLE_JOB)
     public ResultDTO<Void> disableJob(Long jobId, Long appId) {
         checkJobIdValid(jobId, appId);
         jobService.disableJob(jobId);
+        return ResultDTO.success(null);
+    }
+
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: disableJobList
+     * @params [jobIdInfo]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 14:06
+     */
+    @PostMapping(OpenAPIConstant.DISABLE_JOB_LIST)
+//    public ResultDTO<Void> disableJobList(@RequestBody JobIdListInfo jobIdInfo) {
+//        jobIdInfo.getJobIdList().parallelStream().forEach((jobId) -> {
+//            checkJobIdValid(jobId, jobIdInfo.getAppId());
+//            jobService.disableJob(jobId);
+//        });
+//        return ResultDTO.success(null);
+//    }
+
+    public ResultDTO<Void> disableJobList(@RequestBody JobIdListInfo jobIdInfo) {
+        int batchSize = 20;
+        List<Long> jobIdList = jobIdInfo.getJobIdList();
+        for (int i = 0; i < jobIdList.size(); i += batchSize) {
+            List<Long> batch = jobIdList.subList(i, Math.min(i + batchSize, jobIdList.size()));
+            batch.parallelStream().forEach(jobId -> {
+                checkJobIdValid(jobId, jobIdInfo.getAppId());
+                jobService.disableJob(jobId);
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        }
         return ResultDTO.success(null);
     }
 
@@ -153,6 +300,28 @@ public class OpenAPIController {
     public PowerResultDTO<Long> runJob2(@RequestBody RunJobRequest runJobRequest) {
         checkJobIdValid(runJobRequest.getJobId(), runJobRequest.getAppId());
         return PowerResultDTO.s(jobService.runJob(runJobRequest.getAppId(), runJobRequest));
+    }
+	
+	@PostMapping(OpenAPIConstant.RUN_JOB_LIST)
+    public ResultDTO<List<Long>> runJobList(@RequestBody List<RunJobIdListInfo> runJobIdListInfoList) {
+        List<Long> jobList = new ArrayList<>();
+        int batchSize = 20;
+        for (int i = 0; i < runJobIdListInfoList.size(); i += batchSize) {
+            List<RunJobIdListInfo> batch = runJobIdListInfoList.subList(i, Math.min(i + batchSize, runJobIdListInfoList.size()));
+            batch.parallelStream().forEach(runJobIdListInfo -> {
+                checkJobIdValid(runJobIdListInfo.getJobId(), runJobIdListInfo.getAppId());
+                RunJobRequest runJobRequest = new RunJobRequest().setJobId(runJobIdListInfo.getJobId()).setInstanceParams(runJobIdListInfo.getInstanceParams()).setDelay(runJobIdListInfo.getDelay());
+                long job = jobService.runJob(runJobIdListInfo.getAppId(), runJobRequest);
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                }
+                synchronized (jobList) {
+                    jobList.add(job);
+                }
+            });
+        }
+        return ResultDTO.success(jobList);
     }
 
     /* ************* Instance 区 ************* */
@@ -178,6 +347,23 @@ public class OpenAPIController {
         return ResultDTO.success(null);
     }
 
+    /***
+     * @author wzt
+     * @version 1.0.0
+     * @description: retryInstanceList
+     * @params [retryInstanceListInfo]
+     * @return tech.powerjob.common.response.ResultDTO<java.lang.Void>
+     * @time 2025/7/21 14:33
+     */
+    @PostMapping(OpenAPIConstant.RETRY_INSTANCE_LIST)
+    public ResultDTO<Void> retryInstanceList(@RequestBody RetryInstanceListInfo retryInstanceListInfo) {
+        retryInstanceListInfo.getInstanceIdList().stream().forEach((retryInstanceId) -> {
+            checkInstanceIdValid(retryInstanceId, retryInstanceListInfo.getAppId());
+            instanceService.retryInstance(retryInstanceListInfo.getAppId(), retryInstanceId);
+        });
+        return ResultDTO.success(null);
+    }
+
     @PostMapping(OpenAPIConstant.FETCH_INSTANCE_STATUS)
     public ResultDTO<Integer> fetchInstanceStatus(Long instanceId) {
         InstanceStatus instanceStatus = instanceService.getInstanceStatus(instanceId);
@@ -192,6 +378,11 @@ public class OpenAPIController {
     @PostMapping(OpenAPIConstant.QUERY_INSTANCE)
     public ResultDTO<PageResult<InstanceInfoDTO>> queryInstance(@RequestBody InstancePageQuery powerQuery) {
         return ResultDTO.success(instanceService.queryInstanceInfo(powerQuery));
+    }
+
+    @PostMapping(OpenAPIConstant.QUERY_INSTANCE_LIST)
+    public ResultDTO<List<InstanceInfoDTO>> queryByJobIdList(@RequestBody List<Long> jobIdList) {
+        return ResultDTO.success(instanceService.selectByJobIdList(jobIdList));
     }
 
     /* ************* Workflow 区 ************* */

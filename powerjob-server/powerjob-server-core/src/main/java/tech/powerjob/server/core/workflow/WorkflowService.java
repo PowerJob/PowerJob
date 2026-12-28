@@ -16,7 +16,6 @@ import tech.powerjob.common.request.http.SaveWorkflowNodeRequest;
 import tech.powerjob.common.request.http.SaveWorkflowRequest;
 import tech.powerjob.server.common.SJ;
 import tech.powerjob.common.enums.SwitchableStatus;
-import tech.powerjob.common.enums.WorkflowInstanceStatus;
 import tech.powerjob.server.common.timewheel.holder.InstanceTimeWheelService;
 import tech.powerjob.server.core.scheduler.TimingStrategyService;
 import tech.powerjob.server.core.service.NodeValidateService;
@@ -25,7 +24,6 @@ import tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils;
 import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowNodeInfoDO;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInfoRepository;
-import tech.powerjob.server.persistence.remote.repository.WorkflowInstanceInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowNodeInfoRepository;
 import tech.powerjob.server.remote.server.redirector.DesignateServer;
 
@@ -52,8 +50,6 @@ public class WorkflowService {
     @Resource
     private WorkflowNodeInfoRepository workflowNodeInfoRepository;
     @Resource
-    private WorkflowInstanceInfoRepository workflowInstanceInfoRepository;
-    @Resource
     private NodeValidateService nodeValidateService;
     @Resource
     private TimingStrategyService timingStrategyService;
@@ -79,7 +75,6 @@ public class WorkflowService {
         } else {
             Long finalWfId = wfId;
             wf = workflowInfoRepository.findById(wfId).orElseThrow(() -> new IllegalArgumentException("can't find workflow by id:" + finalWfId));
-            requireNotDeleted(wf);
         }
 
         BeanUtils.copyProperties(req, wf);
@@ -98,8 +93,7 @@ public class WorkflowService {
             wf.setTimeExpression(null);
         } else {
             LifeCycle lifeCycle = Optional.ofNullable(req.getLifeCycle()).orElse(LifeCycle.EMPTY_LIFE_CYCLE);
-            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(wf.getTimeExpressionType()), wf.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd(),
-                    triggerTime -> req.getId() != null && workflowInstanceInfoRepository.existsByWorkflowIdAndStatusInAndExpectedTriggerTime(req.getId(), WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS, triggerTime));
+            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(wf.getTimeExpressionType()), wf.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
             wf.setNextTriggerTime(nextValidTime);
         }
         // 新增工作流，需要先 save 一下获取 ID
@@ -245,7 +239,6 @@ public class WorkflowService {
      */
     public void disableWorkflow(Long wfId, Long appId) {
         WorkflowInfoDO wfInfo = permissionCheck(wfId, appId);
-        requireNotDeleted(wfInfo);
         wfInfo.setStatus(SwitchableStatus.DISABLE.getV());
         wfInfo.setGmtModified(new Date());
         workflowInfoRepository.saveAndFlush(wfInfo);
@@ -259,7 +252,6 @@ public class WorkflowService {
      */
     public void enableWorkflow(Long wfId, Long appId) {
         WorkflowInfoDO wfInfo = permissionCheck(wfId, appId);
-        requireNotDeleted(wfInfo);
         wfInfo.setStatus(SwitchableStatus.ENABLE.getV());
         wfInfo.setGmtModified(new Date());
         workflowInfoRepository.saveAndFlush(wfInfo);
@@ -279,7 +271,6 @@ public class WorkflowService {
 
         delay = delay == null ? 0 : delay;
         WorkflowInfoDO wfInfo = permissionCheck(wfId, appId);
-        requireNotDeleted(wfInfo);
 
         log.info("[WorkflowService-{}] try to run workflow, initParams={},delay={} ms.", wfInfo.getId(), initParams, delay);
         Long wfInstanceId = workflowInstanceManager.create(wfInfo, initParams, System.currentTimeMillis() + delay, null);
@@ -363,12 +354,6 @@ public class WorkflowService {
         wfInfo.setPeDAG(JSON.toJSONString(dagInfo));
     }
 
-
-    private void requireNotDeleted(WorkflowInfoDO workflow) {
-        if (Integer.valueOf(SwitchableStatus.DELETED.getV()).equals(workflow.getStatus())) {
-            throw new PowerJobException("Cannot modify or run a deleted workflow");
-        }
-    }
 
     private WorkflowInfoDO permissionCheck(Long wfId, Long appId) {
         WorkflowInfoDO wfInfo = workflowInfoRepository.findById(wfId).orElseThrow(() -> new IllegalArgumentException("can't find workflow by id: " + wfId));

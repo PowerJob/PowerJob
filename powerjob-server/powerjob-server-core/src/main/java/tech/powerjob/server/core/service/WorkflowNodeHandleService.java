@@ -6,7 +6,6 @@ import org.springframework.stereotype.Service;
 import tech.powerjob.common.enums.WorkflowNodeType;
 import tech.powerjob.common.model.PEWorkflowDAG;
 import tech.powerjob.common.utils.CommonUtils;
-import tech.powerjob.server.core.workflow.WorkflowInstanceUpdater;
 import tech.powerjob.server.core.workflow.hanlder.ControlNodeHandler;
 import tech.powerjob.server.core.workflow.hanlder.TaskNodeHandler;
 import tech.powerjob.server.core.workflow.hanlder.WorkflowNodeHandlerMarker;
@@ -31,9 +30,7 @@ public class WorkflowNodeHandleService {
 
     private final WorkflowInstanceInfoRepository workflowInstanceInfoRepository;
 
-    private final WorkflowInstanceUpdater workflowInstanceUpdater;
-
-    public WorkflowNodeHandleService(List<ControlNodeHandler> controlNodeHandlerList, List<TaskNodeHandler> taskNodeHandlerList, WorkflowInstanceInfoRepository workflowInstanceInfoRepository, WorkflowInstanceUpdater workflowInstanceUpdater) {
+    public WorkflowNodeHandleService(List<ControlNodeHandler> controlNodeHandlerList, List<TaskNodeHandler> taskNodeHandlerList, WorkflowInstanceInfoRepository workflowInstanceInfoRepository) {
         // init
         controlNodeHandlerContainer = new EnumMap<>(WorkflowNodeType.class);
         taskNodeHandlerContainer = new EnumMap<>(WorkflowNodeType.class);
@@ -41,7 +38,6 @@ public class WorkflowNodeHandleService {
         taskNodeHandlerList.forEach(taskNodeHandler -> taskNodeHandlerContainer.put(taskNodeHandler.matchingType(), taskNodeHandler));
         //
         this.workflowInstanceInfoRepository = workflowInstanceInfoRepository;
-        this.workflowInstanceUpdater = workflowInstanceUpdater;
     }
 
     /**
@@ -52,7 +48,7 @@ public class WorkflowNodeHandleService {
 
         // 创建任务实例
         taskNodeList.forEach(taskNode -> {
-            // 注意：任务实例与 DAG 在同一个事务中保存，如果在这里创建实例部分失败，已经生成的实例会一起回滚
+            // 注意：这里必须保证任务实例全部创建成功，如果在这里创建实例部分失败，会导致 DAG 信息不会更新，已经生成的实例节点在工作流日志中没法展示
             TaskNodeHandler taskNodeHandler = (TaskNodeHandler) findMatchingHandler(taskNode);
             taskNodeHandler.createTaskInstance(taskNode, dag, wfInstanceInfo);
             log.debug("[Workflow-{}|{}] workflowInstance start to process new node(nodeId={},jobId={})", wfInstanceInfo.getWorkflowId(), wfInstanceInfo.getWfInstanceId(), taskNode.getNodeId(), taskNode.getJobId());
@@ -61,10 +57,10 @@ public class WorkflowNodeHandleService {
         wfInstanceInfo.setDag(JSON.toJSONString(dag));
         workflowInstanceInfoRepository.saveAndFlush(wfInstanceInfo);
         // 启动
-        taskNodeList.forEach(taskNode -> workflowInstanceUpdater.afterCommit(() -> {
+        taskNodeList.forEach(taskNode -> {
             TaskNodeHandler taskNodeHandler = (TaskNodeHandler) findMatchingHandler(taskNode);
             taskNodeHandler.startTaskInstance(taskNode);
-        }));
+        });
 
 
     }
