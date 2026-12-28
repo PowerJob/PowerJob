@@ -21,6 +21,7 @@ import tech.powerjob.worker.common.WorkerRuntime;
 import tech.powerjob.worker.common.constants.TaskConstant;
 import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.common.utils.TransportUtils;
+import tech.powerjob.worker.core.processor.ProcessResult;
 import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.SwapTaskPersistenceService;
 import tech.powerjob.worker.persistence.TaskDO;
@@ -225,9 +226,13 @@ public class CommonTaskTracker extends HeavyTaskTracker {
                                 TaskStatus lastTaskStatus = TaskStatus.of(resultTask.getStatus());
 
                                 if (lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS || lastTaskStatus == TaskStatus.WORKER_PROCESS_FAILED) {
-                                    finished.set(true);
-                                    success = lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS;
-                                    result = resultTask.getResult();
+                                    Optional<ProcessResult> finalResult = getFinalResult(resultTask);
+                                    // 查询不到时先不结束，下次检查时再判断
+                                    if (finalResult.isPresent()) {
+                                        finished.set(true);
+                                        success = finalResult.get().isSuccess();
+                                        result = finalResult.get().getMsg();
+                                    }
                                 }
 
                             } else {

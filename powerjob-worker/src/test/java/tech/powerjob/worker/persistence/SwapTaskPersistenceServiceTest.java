@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import tech.powerjob.common.PowerJobDKey;
 import tech.powerjob.common.enums.ExecuteType;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.worker.common.constants.StoreStrategy;
 import tech.powerjob.worker.common.constants.TaskConstant;
@@ -42,6 +43,7 @@ class SwapTaskPersistenceServiceTest {
      * This is checked before each batch of 50 is saved, so there can be 250.
      */
     private static final int MAX_TASKS_IN_DATABASE = 200;
+    private static final TaskDO ROOT_TASK = task("0", TaskConstant.ROOT_TASK_NAME);
 
     private InterceptedDatabase database;
     private SwapTaskPersistenceService service;
@@ -99,7 +101,7 @@ class SwapTaskPersistenceServiceTest {
     }
 
     /**
-     * A retried root task submits the same sub tasks once more, but not necessarily in the same batches.
+     * If the sub tasks of a retried task can't be deleted, it submits the same ones once more, but not necessarily in the same batches.
      */
     @Test
     void newSubTasksAreSavedEvenIfOthersOfTheirBatchExist() {
@@ -283,6 +285,124 @@ class SwapTaskPersistenceServiceTest {
     }
 
     @Test
+    void deletedSubTasksAreNeitherExecutedNorReduced() {
+        map(0, 500);
+        List<TaskDO> executed = tasks(INSTANCE_ID, 250);
+        executed.subList(0, 100).forEach(this::finish);
+        executed.subList(100, 250).forEach(task -> finish(task, TaskStatus.WORKER_PROCESS_FAILED));
+        // Results of both kinds are in the file, and 250 sub tasks are still waiting in the other one.
+        await(() -> database.countTasks(INSTANCE_ID, TaskStatus.WORKER_PROCESS_SUCCESS) == 0 && count(TaskStatus.WORKER_PROCESS_FAILED) > database.countTasks(INSTANCE_ID, TaskStatus.WORKER_PROCESS_FAILED));
+
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis());
+
+        assertEquals(0, countAll());
+        mapAgain(500);
+        executeAll();
+        assertOnlyNewResults(500);
+    }
+
+    @Test
+    void subTasksWhichCouldNotBeMovedYetAreDeletedAsWell() {
+        map(0, 500);
+        database.writable = false;
+        executeSavedTasks();
+        // They have already been read from the file.
+        await(() -> database.refusedSaves.get() >= 2);
+
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis());
+        database.writable = true;
+
+        mapAgain(500);
+        executeAll();
+        assertOnlyNewResults(500);
+    }
+
+    /**
+     * Otherwise a batch which has just been read from the file would be saved after the others have been deleted.
+     */
+    @Test
+    void subTasksAreNotDeletedWhileOthersAreBeingMoved() {
+        CompletableFuture<Integer> deleted = new CompletableFuture<>();
+        AtomicBoolean waited = new AtomicBoolean();
+        map(0, 300);
+        database.whileSaving.set(() -> {
+            CompletableFuture.runAsync(() -> deleted.complete(service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis())));
+            waited.set(!waitFor(deleted::isDone, 300));
+        });
+
+        executeSavedTasks();
+
+        await(deleted::isDone);
+        assertTrue(waited.get());
+        assertEquals(0, countAll());
+    }
+
+    /**
+     * Otherwise they would still be dispatched, or their parent task would be executed again while they are running.
+     */
+    @Test
+    void deletingSubTasksFailsIfTheDatabaseIsBroken() throws Exception {
+        map(0, 50);
+        assertTrue(service.hasSubTasks(ROOT_TASK));
+
+        database.breakDown();
+
+        assertThrows(PowerJobException.class, () -> service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis()));
+        assertThrows(PowerJobException.class, () -> service.hasSubTasks(ROOT_TASK));
+    }
+
+    /**
+     * If the parent task isn't the root task, the files can't be emptied. Sub tasks which have ended can already be there, if there are suddenly too many.
+     */
+    @Test
+    void resultsOfDeletedSubTasksAreNotReduced() {
+        map(0, 300);
+        executeAll();
+        await(() -> count(TaskStatus.WORKER_PROCESS_SUCCESS) > database.countTasks(INSTANCE_ID));
+
+        service.deleteSubTasks(task("0", "SUB_TASK"), Collections.emptySet(), System.currentTimeMillis());
+
+        assertEquals(Collections.emptyList(), service.getAllTaskResult(INSTANCE_ID, INSTANCE_ID));
+    }
+
+    /**
+     * A running sub task may be waiting for them, and some could be in the file.
+     */
+    @Test
+    void filesAreNotEmptiedWhileSubTasksOfRunningOnesAreNeeded() {
+        map(0, 300);
+
+        service.deleteSubTasks(ROOT_TASK, Collections.singleton("0.1"), System.currentTimeMillis());
+
+        assertEquals(50, countAll());
+    }
+
+    @Test
+    void deletedSubTasksMakeRoomInTheDatabase() {
+        map(0, 250);
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis());
+
+        mapAgain(250);
+
+        assertEquals(250, database.countTasks(INSTANCE_ID));
+    }
+
+    /**
+     * The files contain sub tasks of all parents.
+     */
+    @Test
+    void onlySubTasksOfTheRootTaskCanBeDeletedFromTheFiles() {
+        TaskDO subTask = task("0.1", "SUB_TASK");
+        assertTrue(service.canDeleteSubTasks(subTask));
+
+        map(0, 300);
+
+        assertFalse(service.canDeleteSubTasks(subTask));
+        assertFalse(service.canDeleteSubTasks(task("9999", TaskConstant.LAST_TASK_NAME)), "reduce needs the results which are in the files");
+        assertTrue(service.canDeleteSubTasks(ROOT_TASK));
+    }
+
+    @Test
     void subTasksInFilesAreCountedIfTheDatabaseIsEmpty() {
         System.setProperty(PowerJobDKey.WORKER_RUNTIME_SWAP_MAX_ACTIVE_TASK_NUM, "1");
         service = newService(20);
@@ -308,10 +428,30 @@ class SwapTaskPersistenceServiceTest {
      * The root task submits its sub tasks in batches.
      */
     private void map(int from, int to) {
-        List<TaskDO> tasks = tasks(INSTANCE_ID, to);
-        for (int i = from; i < to; i += 50) {
+        saveInBatches(tasks(INSTANCE_ID, to).subList(from, to));
+    }
+
+    /**
+     * The retried root task has a new ID, and submits all of them once more.
+     */
+    private void mapAgain(int count) {
+        List<TaskDO> tasks = tasks(INSTANCE_ID, count);
+        tasks.forEach(task -> task.setTaskId(task.getTaskId().replace("0.", "0-r1.")));
+        saveInBatches(tasks);
+    }
+
+    private void saveInBatches(List<TaskDO> tasks) {
+        for (int i = 0; i < tasks.size(); i += 50) {
             assertTrue(service.batchSave(tasks.subList(i, i + 50)));
         }
+    }
+
+    private static TaskDO task(String taskId, String taskName) {
+        TaskDO task = new TaskDO();
+        task.setInstanceId(INSTANCE_ID);
+        task.setTaskId(taskId);
+        task.setTaskName(taskName);
+        return task;
     }
 
     private void executeAll() {
@@ -351,6 +491,16 @@ class SwapTaskPersistenceServiceTest {
         assertEquals(count, results.size());
         assertEquals(count, results.stream().map(TaskResult::getTaskId).distinct().count());
         assertTrue(results.stream().allMatch(e -> e.isSuccess() && ("result of " + e.getTaskId()).equals(e.getResult())));
+    }
+
+    /**
+     * All sub tasks have been executed, and those which were deleted before are neither reduced nor counted.
+     */
+    private void assertOnlyNewResults(int count) {
+        assertResultsAreComplete(count);
+        assertTrue(service.getAllTaskResult(INSTANCE_ID, INSTANCE_ID).stream().allMatch(e -> e.getTaskId().startsWith("0-r1.")));
+        assertEquals(count, countAll());
+        assertEquals(count, count(TaskStatus.WORKER_PROCESS_SUCCESS));
     }
 
     /**

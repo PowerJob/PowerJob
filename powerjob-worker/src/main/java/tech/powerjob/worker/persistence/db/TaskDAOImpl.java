@@ -8,6 +8,7 @@ import tech.powerjob.worker.persistence.TaskDO;
 
 import java.sql.*;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -90,6 +91,36 @@ public class TaskDAOImpl implements TaskDAO {
         try (Connection conn = connectionFactory.getConnection(); Statement stat = conn.createStatement()) {
             stat.executeUpdate(sql);
             return true;
+        }
+    }
+
+    @Override
+    public boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId) throws SQLException {
+        String sql = "update task_info set task_id = ? where instance_id = ? and task_id = ? and status = ?";
+        try (Connection conn = connectionFactory.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, newTaskId);
+            ps.setLong(2, instanceId);
+            ps.setString(3, taskId);
+            ps.setInt(4, TaskStatus.WAITING_DISPATCH.getValue());
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    @Override
+    public int deleteSubTasks(Long instanceId, String parentTaskId, Collection<String> excludedParentTaskIds, long createdBefore) throws SQLException {
+        String sql = "delete from task_info where instance_id = ? and task_id like ? and status in (?, ?, ?) and created_time < ?" + String.join("", Collections.nCopies(excludedParentTaskIds.size(), " and task_id not like ?"));
+        try (Connection conn = connectionFactory.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, instanceId);
+            ps.setString(2, parentTaskId + ".%");
+            ps.setInt(3, TaskStatus.WAITING_DISPATCH.getValue());
+            ps.setInt(4, TaskStatus.WORKER_PROCESS_FAILED.getValue());
+            ps.setInt(5, TaskStatus.WORKER_PROCESS_SUCCESS.getValue());
+            ps.setLong(6, createdBefore);
+            int index = 7;
+            for (String excludedParentTaskId : excludedParentTaskIds) {
+                ps.setString(index++, excludedParentTaskId + ".%");
+            }
+            return ps.executeUpdate();
         }
     }
 

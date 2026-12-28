@@ -26,6 +26,7 @@ import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.common.utils.TransportUtils;
 import tech.powerjob.worker.common.utils.WorkflowContextUtils;
 import tech.powerjob.worker.core.ha.ProcessorTrackerStatusHolder;
+import tech.powerjob.worker.core.processor.ProcessResult;
 import tech.powerjob.worker.core.tracker.manager.HeavyTaskTrackerManager;
 import tech.powerjob.worker.core.tracker.task.TaskTracker;
 import tech.powerjob.worker.persistence.TaskDO;
@@ -45,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Collectors;
 
 /**
  * 负责管理 JobInstance 的运行，主要包括任务的派发（MR可能存在大量的任务）和状态的更新
@@ -81,8 +83,10 @@ public abstract class HeavyTaskTracker extends TaskTracker {
 
     protected final AtomicBoolean destroyFlag = new AtomicBoolean(false);
 
+    protected final ParentTaskHolder parentTaskHolder;
+
     /**
-     * 写入任务（读锁）与销毁时的删除（写锁）互斥，写入之间不互斥。否则删除之后才写入的任务会一直留在数据库中，而重试的实例 ID 不变，会与它们冲突 GitHub#1229
+     * 写入任务、作废子任务时持有读锁，可以同时进行；销毁时的删除持有写锁，不能与它们同时进行。否则删除之后才写入的任务会一直留在数据库中，而重试的实例 ID 不变，会与它们冲突 GitHub#1229
      */
     private final ReadWriteLock saveLock = new ReentrantReadWriteLock();
 
@@ -95,6 +99,7 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         instanceInfo.setThreadConcurrency(Math.max(1, instanceInfo.getThreadConcurrency()));
         this.ptStatusHolder = new ProcessorTrackerStatusHolder(instanceId, req.getMaxWorkerCount(), req.getAllWorkerAddress());
         this.taskPersistenceService = initTaskPersistenceService(instanceInfo, workerRuntime);
+        this.parentTaskHolder = new ParentTaskHolder(instanceId, taskPersistenceService);
         // 构建缓存
         taskId2BriefInfo = CacheBuilder.newBuilder().maximumSize(1024).softValues().build();
 
@@ -199,8 +204,8 @@ public abstract class HeavyTaskTracker extends TaskTracker {
                     TaskDO taskDO = taskOpt.get();
                     taskBriefInfo = new TaskBriefInfo(taskId, TaskStatus.of(taskDO.getStatus()), taskDO.getLastReportTime());
                 } else {
-                    // 理论上不存在这种情况，除非数据库异常
-                    log.error("[TaskTracker-{}-{}] can't find task by taskId={}.", instanceId, subInstanceId, taskId);
+                    // 任务已经作废（所属的任务重新执行了），或者数据库异常
+                    log.warn("[TaskTracker-{}-{}] can't find task by taskId={}, it may have been discarded.", instanceId, subInstanceId, taskId);
                     taskBriefInfo = new TaskBriefInfo(taskId, TaskStatus.WAITING_DISPATCH, -1L);
                 }
                 // 写入缓存
@@ -267,6 +272,8 @@ public abstract class HeavyTaskTracker extends TaskTracker {
 
             if (!updateResult) {
                 log.warn("[TaskTracker-{}-{}] update task status failed, this task(taskId={}) may be processed repeatedly!", instanceId, subInstanceId, taskId);
+            } else if (TaskStatus.FINISHED_STATUS.contains(newStatus)) {
+                parentTaskHolder.remove(taskId);
             }
 
         } catch (InterruptedException ignore) {
@@ -291,6 +298,16 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         }
         if (CollectionUtils.isEmpty(newTaskList)) {
             return true;
+        }
+        // 一次提交的都属于同一个父任务
+        String firstTaskId = newTaskList.get(0).getTaskId();
+        if (parentTaskHolder.belongsToAbandonedTask(firstTaskId)) {
+            log.warn("[TaskTracker-{}] refuse new tasks(first taskId={}), because their parent task is executed again.", instanceId, firstTaskId);
+            return false;
+        }
+        // 广播的子任务在根任务成功后才生成，而且每个 worker 只能执行一次，因此不能作废
+        if (executeType != ExecuteType.BROADCAST) {
+            parentTaskHolder.register(firstTaskId);
         }
         // 基础处理（多循环一次虽然有些浪费，但分布式执行中，这点耗时绝不是主要占比，忽略不计！）
         newTaskList.forEach(task -> {
@@ -430,7 +447,17 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         }
         try {
             // 必须在持有锁之后检查，否则检查之后、写入之前，任务可能已经被删除
-            return finished.get() || taskPersistenceService.batchSave(tasks);
+            if (finished.get()) {
+                return true;
+            }
+            boolean success = taskPersistenceService.batchSave(tasks);
+            // 写入期间，父任务可能刚好开始重新执行。之前的子任务已经作废，这一批需要单独删除
+            if (success && parentTaskHolder.belongsToAbandonedTask(tasks.get(0).getTaskId())) {
+                log.warn("[TaskTracker-{}] discard new tasks(first taskId={}), because their parent task is executed again.", instanceId, tasks.get(0).getTaskId());
+                taskPersistenceService.deleteTasksByTaskIds(instanceId, tasks.stream().map(TaskDO::getTaskId).collect(Collectors.toList()));
+                return false;
+            }
+            return success;
         } finally {
             saveLock.readLock().unlock();
         }
@@ -478,6 +505,39 @@ public abstract class HeavyTaskTracker extends TaskTracker {
     }
 
     /**
+     * 作废将要重新执行的任务之前提交的子任务
+     */
+    private void discardSubTasks() {
+        // 与 saveTasks 一样，不能与销毁同时进行。重试的实例 ID 不变，销毁之后再删除，会误删重试的子任务
+        if (!saveLock.readLock().tryLock()) {
+            return;
+        }
+        try {
+            if (!finished.get()) {
+                parentTaskHolder.discardSubTasks();
+            }
+        } finally {
+            saveLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * 根据最终任务（reduce 或 postProcess）得出实例的结果
+     * 根任务失败时，子任务可能没有提交完整，无论最终任务的结果如何都视为失败 GitHub#1233
+     *
+     * @param lastTask 已经结束的最终任务
+     * @return 实例的结果，查询不到根任务时为空
+     */
+    protected Optional<ProcessResult> getFinalResult(TaskDO lastTask) {
+        return taskPersistenceService.getRootTask(instanceId, lastTask.getSubInstanceId()).map(rootTask -> {
+            if (rootTask.getStatus() == TaskStatus.WORKER_PROCESS_SUCCESS.getValue()) {
+                return new ProcessResult(lastTask.getStatus() == TaskStatus.WORKER_PROCESS_SUCCESS.getValue(), lastTask.getResult());
+            }
+            return new ProcessResult(false, String.format("root task failed: %s; result: %s", rootTask.getResult(), lastTask.getResult()));
+        });
+    }
+
+    /**
      * 获取任务实例产生的各个Task状态，用于分析任务实例执行情况
      *
      * @param subInstanceId 子任务实例ID
@@ -515,6 +575,9 @@ public abstract class HeavyTaskTracker extends TaskTracker {
 
             Stopwatch stopwatch = Stopwatch.createStarted();
 
+            // 0. 作废将要重新执行的任务之前提交的子任务
+            discardSubTasks();
+
             // 1. 获取可以派发任务的 ProcessorTracker
             List<String> availablePtIps = ptStatusHolder.getAvailableProcessorTrackers();
 
@@ -534,11 +597,15 @@ public abstract class HeavyTaskTracker extends TaskTracker {
             // 4. 循环查询数据库，获取需要派发的任务
             while (maxDispatchNum > currentDispatchNum) {
 
-                int dbQueryLimit = Math.min(DB_QUERY_LIMIT, (int) maxDispatchNum);
+                // 暂时不能派发的任务也会查询出来，因此多查询一些，避免其他任务一直得不到派发
+                int dbQueryLimit = Math.min(DB_QUERY_LIMIT, (int) maxDispatchNum) + parentTaskHolder.getPostponedNum();
                 List<TaskDO> needDispatchTasks = taskPersistenceService.getTaskByStatus(instanceId, TaskStatus.WAITING_DISPATCH, dbQueryLimit);
                 currentDispatchNum += needDispatchTasks.size();
 
                 needDispatchTasks.forEach(task -> {
+                    if (parentTaskHolder.isPostponed(task.getTaskId())) {
+                        return;
+                    }
                     // 获取 ProcessorTracker 地址，如果 Task 中自带了 Address，则使用该 Address
                     String ptAddress = task.getAddress();
                     if (StringUtils.isEmpty(ptAddress) || RemoteConstant.EMPTY_ADDRESS.equals(ptAddress)) {

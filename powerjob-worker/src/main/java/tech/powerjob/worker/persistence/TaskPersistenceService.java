@@ -29,6 +29,8 @@ public interface TaskPersistenceService {
 
     Optional<TaskDO> getLastTask(Long instanceId, Long subInstanceId);
 
+    Optional<TaskDO> getRootTask(Long instanceId, Long subInstanceId);
+
     List<TaskDO> getAllUnFinishedTaskByAddress(Long instanceId, String address);
 
     List<TaskDO> getTaskByStatus(Long instanceId, TaskStatus status, int limit);
@@ -46,4 +48,30 @@ public interface TaskPersistenceService {
     boolean deleteAllSubInstanceTasks(Long instanceId, Long subInstanceId);
 
     boolean deleteTasksByTaskIds(Long instanceId, Collection<String> taskId);
+
+    /**
+     * 修改任务 ID，仅当任务仍在等待派发时有效
+     *
+     * @return 是否已经修改
+     */
+    boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId);
+
+    /**
+     * 是否可以单独删除某个任务提交的子任务
+     */
+    boolean canDeleteSubTasks(TaskDO parentTask);
+
+    /**
+     * 删除某个任务提交的子任务，包括子任务再提交的。正在执行的不会删除
+     *
+     * @param excludedParentTaskIds 这些任务提交的子任务不会删除
+     * @param createdBefore          只删除在这之前创建的
+     * @return 删除的数量
+     */
+    int deleteSubTasks(TaskDO parentTask, Collection<String> excludedParentTaskIds, long createdBefore);
+
+    /**
+     * 某个任务提交的子任务是否还在
+     */
+    boolean hasSubTasks(TaskDO parentTask);
 }

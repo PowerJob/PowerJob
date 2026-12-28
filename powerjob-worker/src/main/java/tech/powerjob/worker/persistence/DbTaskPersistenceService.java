@@ -142,21 +142,33 @@ public class DbTaskPersistenceService implements TaskPersistenceService {
      */
     @Override
     public Optional<TaskDO> getLastTask(Long instanceId, Long subInstanceId) {
+        return getTaskByName(instanceId, subInstanceId, TaskConstant.LAST_TASK_NAME);
+    }
+
+    /**
+     * 获取根任务。它重新执行后会换一个 ID，因此只能根据名称查询
+     */
+    @Override
+    public Optional<TaskDO> getRootTask(Long instanceId, Long subInstanceId) {
+        return getTaskByName(instanceId, subInstanceId, TaskConstant.ROOT_TASK_NAME);
+    }
+
+    private Optional<TaskDO> getTaskByName(Long instanceId, Long subInstanceId, String taskName) {
 
         try {
             SimpleTaskQuery query = new SimpleTaskQuery();
             query.setInstanceId(instanceId);
             query.setSubInstanceId(subInstanceId);
-            query.setTaskName(TaskConstant.LAST_TASK_NAME);
+            query.setTaskName(taskName);
             return execute(() -> {
                 List<TaskDO> taskDOS = taskDAO.simpleQuery(query);
                 if (CollectionUtils.isEmpty(taskDOS)) {
                     return Optional.empty();
                 }
                 return Optional.of(taskDOS.get(0));
-            }, cost -> log.warn("[TaskPersistenceService] [Slow] [{}.{}] getLastTask cost {}ms", instanceId, subInstanceId, cost));
+            }, cost -> log.warn("[TaskPersistenceService] [Slow] [{}.{}] getTaskByName({}) cost {}ms", instanceId, subInstanceId, taskName, cost));
         }catch (Exception e) {
-            log.error("[TaskPersistenceService] get last task for instance(id={}) failed.", instanceId, e);
+            log.error("[TaskPersistenceService] get task(name={}) for instance(id={}) failed.", taskName, instanceId, e);
         }
 
         return Optional.empty();
@@ -316,6 +328,53 @@ public class DbTaskPersistenceService implements TaskPersistenceService {
             log.error("[TaskPersistenceService] deleteTasksByTaskIds failed, instanceId={}.", instanceId, e);
         }
         return false;
+    }
+
+    @Override
+    public boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId) {
+        try {
+            return execute(() -> taskDAO.changeWaitingTaskId(instanceId, taskId, newTaskId), cost -> log.warn("[TaskPersistenceService] [Slow] [{}] changeWaitingTaskId(taskId={}) cost {}ms", instanceId, taskId, cost));
+        }catch (Exception e) {
+            log.error("[TaskPersistenceService] changeWaitingTaskId failed, instanceId={}, taskId={}.", instanceId, taskId, e);
+        }
+        return false;
+    }
+
+    @Override
+    public boolean canDeleteSubTasks(TaskDO parentTask) {
+        return true;
+    }
+
+    /**
+     * 删除失败时需要抛出异常，放弃这一轮派发，否则要作废的子任务仍会被派发
+     */
+    @Override
+    public int deleteSubTasks(TaskDO parentTask, Collection<String> excludedParentTaskIds, long createdBefore) {
+        Long instanceId = parentTask.getInstanceId();
+        String parentTaskId = parentTask.getTaskId();
+        try {
+            return execute(() -> taskDAO.deleteSubTasks(instanceId, parentTaskId, excludedParentTaskIds, createdBefore), cost -> log.warn("[TaskPersistenceService] [Slow] [{}] deleteSubTasks(parentTaskId={}) cost {}ms", instanceId, parentTaskId, cost));
+        }catch (Exception e) {
+            throw new PowerJobException("delete sub tasks failed for instance: " + instanceId, e);
+        }
+    }
+
+    /**
+     * 查询失败时需要抛出异常，不能当作没有子任务，否则父任务会在它们还在执行时就重新执行
+     */
+    @Override
+    public boolean hasSubTasks(TaskDO parentTask) {
+        Long instanceId = parentTask.getInstanceId();
+        String parentTaskId = parentTask.getTaskId();
+        try {
+            SimpleTaskQuery query = new SimpleTaskQuery();
+            query.setInstanceId(instanceId);
+            query.setQueryCondition(String.format("task_id like '%s.%%'", parentTaskId));
+            query.setLimit(1);
+            return execute(() -> !CollectionUtils.isEmpty(taskDAO.simpleQuery(query)), cost -> log.warn("[TaskPersistenceService] [Slow] [{}] hasSubTasks(parentTaskId={}) cost {}ms", instanceId, parentTaskId, cost));
+        }catch (Exception e) {
+            throw new PowerJobException("query sub tasks failed for instance: " + instanceId, e);
+        }
     }
 
     private static SimpleTaskQuery genKeyQuery(Long instanceId, String taskId) {
