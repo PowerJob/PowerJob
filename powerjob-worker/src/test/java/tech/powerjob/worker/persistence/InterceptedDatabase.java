@@ -1,6 +1,7 @@
 package tech.powerjob.worker.persistence;
 
 import tech.powerjob.common.RemoteConstant;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.worker.common.constants.StoreStrategy;
 import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.core.processor.TaskResult;
@@ -28,15 +29,20 @@ import java.util.stream.IntStream;
 public class InterceptedDatabase extends DbTaskPersistenceService {
 
     public final AtomicReference<Runnable> whileQuerying = new AtomicReference<>();
+    public final AtomicReference<Runnable> whileQueryingByCondition = new AtomicReference<>();
     public final AtomicReference<Runnable> whileCounting = new AtomicReference<>();
     public final AtomicReference<Runnable> afterCounting = new AtomicReference<>();
     public final AtomicReference<Runnable> whileSaving = new AtomicReference<>();
     public final AtomicReference<Runnable> whileUpdating = new AtomicReference<>();
+    public final AtomicReference<Runnable> whileChangingTaskId = new AtomicReference<>();
+    public final AtomicReference<Runnable> whileDeletingSubTasks = new AtomicReference<>();
     public final AtomicReference<Runnable> whileDeleting = new AtomicReference<>();
+    public final AtomicReference<Runnable> whileDeletingByIds = new AtomicReference<>();
     public final AtomicReference<Runnable> whileLoadingResults = new AtomicReference<>();
     public final AtomicReference<Runnable> afterLoadingResults = new AtomicReference<>();
     public volatile boolean writable = true;
     public final AtomicInteger refusedSaves = new AtomicInteger();
+    public volatile boolean rootTaskReadable = true;
     public volatile boolean deletable = true;
     public final AtomicInteger refusedDeletions = new AtomicInteger();
 
@@ -83,6 +89,13 @@ public class InterceptedDatabase extends DbTaskPersistenceService {
     }
 
     /**
+     * As if all tasks had been dispatched long ago.
+     */
+    public void ageTasks() throws Exception {
+        execute("UPDATE task_info SET last_modified_time = 0");
+    }
+
+    /**
      * No query succeeds any more. The same happens if the disk is full, because H2 closes the database then.
      */
     public void breakDown() throws Exception {
@@ -120,11 +133,32 @@ public class InterceptedDatabase extends DbTaskPersistenceService {
 
     @Override
     public boolean deleteTasksByTaskIds(Long instanceId, Collection<String> taskIds) {
+        runOnce(whileDeletingByIds);
         if (!deletable) {
             refusedDeletions.incrementAndGet();
             return false;
         }
         return super.deleteTasksByTaskIds(instanceId, taskIds);
+    }
+
+    @Override
+    public boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId) {
+        runOnce(whileChangingTaskId);
+        return super.changeWaitingTaskId(instanceId, taskId, newTaskId);
+    }
+
+    @Override
+    public int deleteSubTasks(TaskDO parentTask, Collection<String> excludedParentTaskIds, long createdBefore) {
+        if (!deletable) {
+            throw new PowerJobException("delete sub tasks failed for instance: " + parentTask.getInstanceId());
+        }
+        runOnce(whileDeletingSubTasks);
+        return super.deleteSubTasks(parentTask, excludedParentTaskIds, createdBefore);
+    }
+
+    @Override
+    public Optional<TaskDO> getRootTask(Long instanceId, Long subInstanceId) {
+        return rootTaskReadable ? super.getRootTask(instanceId, subInstanceId) : Optional.empty();
     }
 
     @Override
@@ -137,6 +171,12 @@ public class InterceptedDatabase extends DbTaskPersistenceService {
     public List<TaskDO> getTaskByStatus(Long instanceId, TaskStatus status, int limit) {
         runOnce(whileQuerying);
         return super.getTaskByStatus(instanceId, status, limit);
+    }
+
+    @Override
+    public List<TaskDO> getTaskByQuery(Long instanceId, String customQuery) {
+        runOnce(whileQueryingByCondition);
+        return super.getTaskByQuery(instanceId, customQuery);
     }
 
     @Override

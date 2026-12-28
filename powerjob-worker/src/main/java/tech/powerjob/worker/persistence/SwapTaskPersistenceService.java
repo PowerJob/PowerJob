@@ -1,6 +1,7 @@
 package tech.powerjob.worker.persistence;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.PowerJobDKey;
 import tech.powerjob.common.enhance.SafeRunnable;
@@ -49,16 +50,25 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     private final LongAdder externalSucceedRecordNum = new LongAdder();
     private final LongAdder externalFailedRecordNum = new LongAdder();
 
+    /**
+     * 子任务已经作废的任务。有些结果在作废之前就移到了外部存储，汇总时需要排除
+     */
+    private final Set<String> discardedParentTaskIds = Sets.newConcurrentHashSet();
+
     private final boolean needResult;
     private final boolean canUseSwap;
     private final TaskPersistenceService dbTaskPersistenceService;
 
     private volatile boolean swapEnabled;
     private volatile boolean finished = false;
-    private ExternalTaskPersistenceService externalTaskPersistenceService;
+    private volatile ExternalTaskPersistenceService externalTaskPersistenceService;
+    /**
+     * 已经从文件读出，但还没有写入数据库的任务
+     */
+    private List<TaskDO> movingInTasks = Lists.newArrayList();
 
     /**
-     * 搬运一批任务时，它们会短暂地同时在数据库和文件里。统计和销毁不能看到这种中间状态，因此与搬运互斥
+     * 搬运一批任务时，它们会短暂地同时在数据库和文件里。统计、销毁和删除子任务时不能看到这种中间状态，因此与搬运互斥
      * 搬运线程会连续搬运很多批，使用公平锁，其他线程最多等待一批
      */
     private final Lock moveLock = new ReentrantLock(true);
@@ -144,6 +154,21 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         return dbTaskPersistenceService.deleteTasksByTaskIds(instanceId, taskId);
     }
 
+    @Override
+    public Optional<TaskDO> getRootTask(Long instanceId, Long subInstanceId) {
+        return dbTaskPersistenceService.getRootTask(instanceId, subInstanceId);
+    }
+
+    @Override
+    public boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId) {
+        return dbTaskPersistenceService.changeWaitingTaskId(instanceId, taskId, newTaskId);
+    }
+
+    @Override
+    public boolean hasSubTasks(TaskDO parentTask) {
+        return dbTaskPersistenceService.hasSubTasks(parentTask);
+    }
+
     /* 重写区 */
 
     @Override
@@ -184,6 +209,50 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         }
         PersistenceServiceManager.unregister(instanceId);
         return dbTaskPersistenceService.deleteAllTasks(instanceId);
+    }
+
+    /**
+     * 外部存储中混有各个任务提交的子任务，只能整个清空，因此启用 SWAP 后仅支持根任务
+     */
+    @Override
+    public boolean canDeleteSubTasks(TaskDO parentTask) {
+        return !swapEnabled || isRootTask(parentTask);
+    }
+
+    @Override
+    public int deleteSubTasks(TaskDO parentTask, Collection<String> excludedParentTaskIds, long createdBefore) {
+        discardedParentTaskIds.add(parentTask.getTaskId());
+        moveLock.lock();
+        try {
+            // 只能整个清空，因此要等到没有需要保留的
+            if (swapEnabled && isRootTask(parentTask) && excludedParentTaskIds.isEmpty()) {
+                clearExternalTasks();
+            }
+            int deletedNum = dbTaskPersistenceService.deleteSubTasks(parentTask, excludedParentTaskIds, createdBefore);
+            dbRecordNum.add(-deletedNum);
+            return deletedNum;
+        } finally {
+            moveLock.unlock();
+        }
+    }
+
+    private boolean isDiscarded(String taskId) {
+        return discardedParentTaskIds.stream().anyMatch(parentTaskId -> taskId.startsWith(parentTaskId + "."));
+    }
+
+    private static boolean isRootTask(TaskDO task) {
+        return TaskConstant.ROOT_TASK_NAME.equals(task.getTaskName());
+    }
+
+    private void clearExternalTasks() {
+        // 先清空计数，这样即使新文件创建失败，搬运线程也不会读取已经关闭的文件
+        movingInTasks.clear();
+        externalPendingRecordNum.reset();
+        externalSucceedRecordNum.reset();
+        externalFailedRecordNum.reset();
+        // 关闭时会删除文件
+        CommonUtils.executeIgnoreException(() -> externalTaskPersistenceService.close());
+        externalTaskPersistenceService = new ExternalTaskFileSystemPersistenceService(instanceId, needResult);
     }
 
     @Override
@@ -231,7 +300,7 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         // 移出时先写文件再删数据库，因此先查数据库再读文件不会遗漏。但期间移出的任务两边都有，重复移出或执行的任务在文件中有多份，需要去重
         Set<String> taskIds = dbTaskResult.stream().map(TaskResult::getTaskId).collect(Collectors.toSet());
         externalTaskPersistenceService.readAllFinishedTask(t -> {
-            if (!taskIds.add(t.getTaskId())) {
+            if (isDiscarded(t.getTaskId()) || !taskIds.add(t.getTaskId())) {
                 return;
             }
             TaskResult taskResult = new TaskResult();
@@ -248,11 +317,6 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     }
 
     private class YuGong extends SafeRunnable {
-
-        /**
-         * 已经从文件读出，但还没有写入数据库的任务
-         */
-        private List<TaskDO> movingInTasks = Lists.newArrayList();
 
         @Override
         protected void run0() {
@@ -336,7 +400,7 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
             if (persistTask2Db(movingInTasks)) {
                 movingInTasks.clear();
             } else {
-                // 父任务重试时会重复提交子任务，已经在数据库里的不需要再写入，否则这一批永远写不进去
+                // 非根任务重试时会重复提交子任务，已经在数据库里的不需要再写入，否则这一批永远写不进去
                 skipSavedTasks(movingInTasks);
             }
 
@@ -385,8 +449,8 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
 
         private List<TaskDO> queryFinishedTask(TaskStatus status) {
             List<TaskDO> tasks = dbTaskPersistenceService.getTaskByStatus(instanceId, status, 100);
-            // 最终任务需要留在数据库，否则 TaskTracker 会认为还没有创建，导致 reduce 重复执行
-            tasks.removeIf(task -> TaskConstant.LAST_TASK_NAME.equals(task.getTaskName()));
+            // 最终任务需要留在数据库，否则 TaskTracker 会认为还没有创建，导致 reduce 重复执行。根任务也需要，TaskTracker 要根据它判断实例的结果
+            tasks.removeIf(task -> TaskConstant.LAST_TASK_NAME.equals(task.getTaskName()) || isRootTask(task));
             return tasks;
         }
 

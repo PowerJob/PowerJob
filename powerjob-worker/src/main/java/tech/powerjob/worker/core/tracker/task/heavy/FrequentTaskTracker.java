@@ -22,6 +22,7 @@ import tech.powerjob.worker.common.constants.TaskConstant;
 import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.common.utils.LRUCache;
 import tech.powerjob.worker.common.utils.TransportUtils;
+import tech.powerjob.worker.core.processor.ProcessResult;
 import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.TaskDO;
 
@@ -321,7 +322,8 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
 
                                 TaskStatus lastTaskStatus = TaskStatus.of(lastTaskOptional.get().getStatus());
                                 if (lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS || lastTaskStatus == TaskStatus.WORKER_PROCESS_FAILED) {
-                                    onFinished(subInstanceId, lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS, lastTaskOptional.get().getResult(), iterator);
+                                    // 查询不到时先不结束，下次检查时再判断
+                                    getFinalResult(lastTaskOptional.get()).ifPresent(finalResult -> onFinished(subInstanceId, finalResult.isSuccess(), finalResult.getMsg(), iterator));
                                 }
                             } else {
 
@@ -401,6 +403,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
         }
         // 删除数据库相关数据
         taskPersistenceService.deleteAllSubInstanceTasks(instanceId, subInstanceId);
+        parentTaskHolder.removeAll(subInstanceId);
 
         // FIX_DELAY 则调度下次任务
         if (timeExpressionType == TimeExpressionType.FIXED_DELAY) {

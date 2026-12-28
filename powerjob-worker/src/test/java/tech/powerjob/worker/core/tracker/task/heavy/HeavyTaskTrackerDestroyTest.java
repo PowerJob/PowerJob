@@ -218,9 +218,13 @@ class HeavyTaskTrackerDestroyTest {
     }
 
     @Test
-    void subTasksCanBeSavedAtTheSameTime() {
+    void subTasksCanBeSavedAtTheSameTime() throws Exception {
         List<TaskDO> subTasks = tasks(INSTANCE_ID, 200);
+        CountDownLatch rootTask = new CountDownLatch(1);
+        onDispatch = task -> rootTask.countDown();
         start(ExecuteType.MAP, TimeExpressionType.API, null);
+        // Sub tasks must not be submitted before the root task has been dispatched, otherwise they are discarded.
+        assertTrue(rootTask.await(5, TimeUnit.SECONDS));
         // This submits them in another thread. The same thread could always acquire the lock again.
         database.whileSaving.set(() -> assertTimeoutPreemptively(Duration.ofSeconds(5), () -> tracker.join().submitTask(subTasks.subList(100, 200))));
 

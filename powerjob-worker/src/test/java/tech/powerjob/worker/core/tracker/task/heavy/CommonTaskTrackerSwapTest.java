@@ -72,8 +72,8 @@ class CommonTaskTrackerSwapTest {
         }
         succeed(CommonTaskTracker.ROOT_TASK_ID);
         subTasks.subList(0, 150).forEach(task -> succeed(task.getTaskId()));
-        // All finished ones are in the file now, and the other 100 in the database.
-        await(() -> database.countTasks(INSTANCE_ID) == 100 && database.countTasks(INSTANCE_ID, TaskStatus.WAITING_DISPATCH) == 100);
+        // All finished ones are in the file now, except for the root task. The other 100 are in the database.
+        await(() -> database.countTasks(INSTANCE_ID) == 101 && database.countTasks(INSTANCE_ID, TaskStatus.WAITING_DISPATCH) == 100);
 
         database.breakDown();
 

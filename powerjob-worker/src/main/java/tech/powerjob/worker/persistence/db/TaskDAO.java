@@ -29,6 +29,22 @@ public interface TaskDAO {
 
     boolean simpleDelete(SimpleTaskQuery condition) throws SQLException;
 
+    /**
+     * 修改任务 ID，仅当任务仍在等待派发时有效
+     *
+     * @return 是否已经修改
+     */
+    boolean changeWaitingTaskId(Long instanceId, String taskId, String newTaskId) throws SQLException;
+
+    /**
+     * 删除某个任务提交的子任务，包括子任务再提交的。正在执行的不会删除
+     *
+     * @param excludedParentTaskIds 这些任务提交的子任务不会删除
+     * @param createdBefore          只删除在这之前创建的
+     * @return 删除的数量
+     */
+    int deleteSubTasks(Long instanceId, String parentTaskId, Collection<String> excludedParentTaskIds, long createdBefore) throws SQLException;
+
     List<TaskDO> simpleQuery(SimpleTaskQuery query) throws SQLException;
 
     List<Map<String, Object>> simpleQueryPlus(SimpleTaskQuery query) throws SQLException;
