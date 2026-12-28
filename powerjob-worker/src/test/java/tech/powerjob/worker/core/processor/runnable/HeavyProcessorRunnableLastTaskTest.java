@@ -62,6 +62,17 @@ class HeavyProcessorRunnableLastTaskTest {
     }
 
     @Test
+    void reduceIsNotCalledIfTheResultsCannotBeLoaded() throws Exception {
+        useDatabase(StoreStrategy.MEMORY);
+        database.breakDown();
+
+        runLastTask();
+
+        assertNull(reduced, "reduce would mistake them for no results");
+        assertEquals(TaskStatus.WORKER_PROCESS_FAILED.getValue(), reportedStatus.get(1));
+    }
+
+    @Test
     void stoppingDoesNotInterruptTheThreadWhichLoadsTheResults() throws Exception {
         useDatabase(StoreStrategy.MEMORY);
         CompletableFuture<Boolean> interrupted = new CompletableFuture<>();

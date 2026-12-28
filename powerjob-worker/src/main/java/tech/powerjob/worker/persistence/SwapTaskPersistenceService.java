@@ -8,6 +8,7 @@ import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.utils.CollectionUtils;
 import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.common.utils.MapUtils;
+import tech.powerjob.worker.common.constants.TaskConstant;
 import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.fs.ExternalTaskPersistenceService;
@@ -18,7 +19,11 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /**
@@ -34,7 +39,7 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     private final long maxActiveTaskNum;
     private final long scheduleRateMs;
     /**
-     * 数据库记录数量，不要求完全精确，仅用于控制存哪里，有一定容忍度
+     * 数据库记录数量，用于控制存哪里（有一定容忍度），以及判断统计查询是否失败。只能在写入成功后增加，偏大会导致实例被误判为失败
      */
     private final LongAdder dbRecordNum = new LongAdder();
     /**
@@ -48,9 +53,15 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     private final boolean canUseSwap;
     private final TaskPersistenceService dbTaskPersistenceService;
 
-    private boolean swapEnabled;
+    private volatile boolean swapEnabled;
     private volatile boolean finished = false;
     private ExternalTaskPersistenceService externalTaskPersistenceService;
+
+    /**
+     * 搬运一批任务时，它们会短暂地同时在数据库和文件里。统计和销毁不能看到这种中间状态，因此与搬运互斥
+     * 搬运线程会连续搬运很多批，使用公平锁，其他线程最多等待一批
+     */
+    private final Lock moveLock = new ReentrantLock(true);
 
     /**
      * 保险措施，当外部数据长时间空时，至少能顺利结束任务，而不是一直卡着
@@ -159,57 +170,77 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
 
     @Override
     public boolean deleteAllTasks(Long instanceId) {
-        finished = true;
-        CommonUtils.executeIgnoreException(() -> {
-            if (swapEnabled) {
-                externalTaskPersistenceService.close();
-            }
-        });
+        // 重试的实例 ID 不变，结束后不能再搬运，否则会误伤重试的任务
+        moveLock.lock();
+        try {
+            finished = true;
+            CommonUtils.executeIgnoreException(() -> {
+                if (swapEnabled) {
+                    externalTaskPersistenceService.close();
+                }
+            });
+        } finally {
+            moveLock.unlock();
+        }
         PersistenceServiceManager.unregister(instanceId);
         return dbTaskPersistenceService.deleteAllTasks(instanceId);
     }
 
     @Override
     public Map<TaskStatus, Long> getTaskStatusStatistics(Long instanceId, Long subInstanceId) {
-        Map<TaskStatus, Long> taskStatusStatistics = dbTaskPersistenceService.getTaskStatusStatistics(instanceId, subInstanceId);
         if (!swapEnabled) {
-            return taskStatusStatistics;
+            Map<TaskStatus, Long> taskStatusStatistics = dbTaskPersistenceService.getTaskStatusStatistics(instanceId, subInstanceId);
+            // 查询期间可能刚启用 SWAP，此时已有任务写入外部存储，需要重新统计
+            if (!swapEnabled) {
+                return taskStatusStatistics;
+            }
         }
 
-        long waitingNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WAITING_DISPATCH) + externalPendingRecordNum.sum();
-        long succeedNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WORKER_PROCESS_SUCCESS) + externalSucceedRecordNum.sum();
-        long failedNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WORKER_PROCESS_FAILED) + externalFailedRecordNum.sum();
+        moveLock.lock();
+        try {
+            Map<TaskStatus, Long> taskStatusStatistics = dbTaskPersistenceService.getTaskStatusStatistics(instanceId, subInstanceId);
+            // 查询失败时返回的也是空，此时不能只统计外部存储，否则会漏掉数据库中未完成的任务，导致实例提前成功
+            if (taskStatusStatistics.isEmpty() && dbRecordNum.sum() > 0) {
+                return taskStatusStatistics;
+            }
 
-        taskStatusStatistics.put(TaskStatus.WAITING_DISPATCH, waitingNum);
-        taskStatusStatistics.put(TaskStatus.WORKER_PROCESS_SUCCESS, succeedNum);
-        taskStatusStatistics.put(TaskStatus.WORKER_PROCESS_FAILED, failedNum);
+            long waitingNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WAITING_DISPATCH) + externalPendingRecordNum.sum();
+            long succeedNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WORKER_PROCESS_SUCCESS) + externalSucceedRecordNum.sum();
+            long failedNum = MapUtils.getLongValue(taskStatusStatistics, TaskStatus.WORKER_PROCESS_FAILED) + externalFailedRecordNum.sum();
 
-        return taskStatusStatistics;
+            taskStatusStatistics.put(TaskStatus.WAITING_DISPATCH, waitingNum);
+            taskStatusStatistics.put(TaskStatus.WORKER_PROCESS_SUCCESS, succeedNum);
+            taskStatusStatistics.put(TaskStatus.WORKER_PROCESS_FAILED, failedNum);
+
+            return taskStatusStatistics;
+        } finally {
+            moveLock.unlock();
+        }
     }
 
     @Override
     public List<TaskResult> getAllTaskResult(Long instanceId, Long subInstanceId) {
 
+        // 结果很多时耗时较长，不能与搬运互斥，否则会间接阻塞状态上报
         List<TaskResult> dbTaskResult = dbTaskPersistenceService.getAllTaskResult(instanceId, subInstanceId);
         if (!swapEnabled) {
             return dbTaskResult;
         }
 
         List<TaskResult> allTaskResult = Lists.newLinkedList(dbTaskResult);
-        while (true) {
-            List<TaskDO> externalTask = externalTaskPersistenceService.readFinishedTask();
-            if (CollectionUtils.isEmpty(externalTask)) {
-                break;
+        // 移出时先写文件再删数据库，因此先查数据库再读文件不会遗漏。但期间移出的任务两边都有，重复移出或执行的任务在文件中有多份，需要去重
+        Set<String> taskIds = dbTaskResult.stream().map(TaskResult::getTaskId).collect(Collectors.toSet());
+        externalTaskPersistenceService.readAllFinishedTask(t -> {
+            if (!taskIds.add(t.getTaskId())) {
+                return;
             }
-            externalTask.forEach(t -> {
-                TaskResult taskResult = new TaskResult();
-                taskResult.setTaskId(t.getTaskId());
-                taskResult.setSuccess(TaskStatus.WORKER_PROCESS_SUCCESS.getValue() == t.getStatus());
-                taskResult.setResult(t.getResult());
+            TaskResult taskResult = new TaskResult();
+            taskResult.setTaskId(t.getTaskId());
+            taskResult.setSuccess(TaskStatus.WORKER_PROCESS_SUCCESS.getValue() == t.getStatus());
+            taskResult.setResult(t.getResult());
 
-                allTaskResult.add(taskResult);
-            });
-        }
+            allTaskResult.add(taskResult);
+        });
 
         return allTaskResult;
 
@@ -217,6 +248,11 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     }
 
     private class YuGong extends SafeRunnable {
+
+        /**
+         * 已经从文件读出，但还没有写入数据库的任务
+         */
+        private List<TaskDO> movingInTasks = Lists.newArrayList();
 
         @Override
         protected void run0() {
@@ -229,106 +265,141 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
                 CommonUtils.easySleep(scheduleRateMs);
 
                 // 顺序很关键，先移出才有空间移入
-                moveOutFinishedTask();
-                moveInPendingTask();
+                moveBatchByBatch(this::moveOutFinishedTask);
+                moveBatchByBatch(this::moveInPendingTask);
             }
         }
 
-        private void moveInPendingTask() {
-
-            while (true) {
-
-                // 外部存储无数据，无需扫描
-                if (externalPendingRecordNum.sum() <= 0) {
-                    lastExternalPendingEmptyTime = -1;
-                    if (externalPendingRecordNum.sum() < 0) {
-                        log.warn("[SwapTaskPersistenceService-{}] externalPendingRecordNum({}) < 0, maybe there's a bug!", instanceId, externalPendingRecordNum);
-                    }
-                    return;
+        /**
+         * 逐批搬运，直到不需要继续，或实例已经结束
+         *
+         * @param moveOneBatch 搬运一批，返回是否需要继续
+         */
+        private void moveBatchByBatch(BooleanSupplier moveOneBatch) {
+            boolean goOn = true;
+            while (goOn) {
+                moveLock.lock();
+                try {
+                    goOn = !finished && moveOneBatch.getAsBoolean();
+                } finally {
+                    moveLock.unlock();
                 }
+            }
+        }
 
-                // 到达 DB 最大数量后跳出扫描
-                if (dbRecordNum.sum() > maxActiveTaskNum) {
-                    // DB为最大数量时，说明此时任务依然满载，不需要进行空超时统计
-                    lastExternalPendingEmptyTime = -1;
-                    return;
-                }
+        private boolean moveInPendingTask() {
 
-                List<TaskDO> taskDOS = getExternalTaskPersistenceService().readPendingTask();
-
-                // 队列空则跳出循环，等待下一次扫描
-                if (CollectionUtils.isEmpty(taskDOS)) {
-
-                    // 走到此处，会满足 DB有可用空间，当文件一直空数据。如果这个过程长期维持，则说明某些地方产生了异常导致判定失准，需要及时止损
-                    if (lastExternalPendingEmptyTime < 0) {
-                        lastExternalPendingEmptyTime = System.currentTimeMillis();
-                    }
-
-                    // 超时机制，处理：DB 存在可导入空间但长期无法拉到数据，同时 externalPendingRecordNum 一直非0导致任务无法判定结束的情况
-                    long offset = System.currentTimeMillis() - lastExternalPendingEmptyTime;
-                    if (offset > MAX_EXTERNAL_PENDING_WAIT_TIME) {
-                        log.warn("[SwapTaskPersistenceService-{}] [moveInPendingTask] Unable to get tasks from external files for a long time, unexpected things may have happened(lastExternalPendingEmptyTime: {}, offsetFromNow: {}). System will reset externalPendingRecordNum so that the task can end(before reset externalPendingRecordNum: {}).", instanceId, lastExternalPendingEmptyTime, offset, externalPendingRecordNum);
-                        externalPendingRecordNum.reset();
-                        return;
-                    }
-
-                    log.debug("[SwapTaskPersistenceService-{}] [moveInPendingTask] readPendingTask from external is empty, finished this loop!", instanceId);
-                    return;
-                }
-
-                // 一旦读取到数据就重置计时器
+            // 外部存储无数据，无需扫描
+            if (externalPendingRecordNum.sum() <= 0) {
                 lastExternalPendingEmptyTime = -1;
-
-                // 一旦读取，无论结果如何都直接减数量，无论后续结果如何
-                externalPendingRecordNum.add(-taskDOS.size());
-
-                boolean persistTask2Db = persistTask2Db(taskDOS);
-                log.debug("[SwapTaskPersistenceService-{}] [moveInPendingTask] readPendingTask size: {}, persistResult: {}, currentDbRecordNum: {}, remainExternalPendingRecordNum: {}", instanceId, taskDOS.size(), persistTask2Db, dbRecordNum, externalPendingRecordNum);
-
-                // 持久化失败的情况，及时跳出本次循环，防止损失扩大，等待下次扫描
-                if (!persistTask2Db) {
-                    log.error("[SwapTaskPersistenceService-{}] [moveInPendingTask] moveIn task failed, these tasks are lost: {}", instanceId, taskDOS);
-                    return;
+                if (externalPendingRecordNum.sum() < 0) {
+                    log.warn("[SwapTaskPersistenceService-{}] externalPendingRecordNum({}) < 0, maybe there's a bug!", instanceId, externalPendingRecordNum);
                 }
+                return false;
             }
+
+            // 到达 DB 最大数量后跳出扫描
+            if (dbRecordNum.sum() > maxActiveTaskNum) {
+                // DB为最大数量时，说明此时任务依然满载，不需要进行空超时统计
+                lastExternalPendingEmptyTime = -1;
+                return false;
+            }
+
+            if (movingInTasks.isEmpty()) {
+                movingInTasks = getExternalTaskPersistenceService().readPendingTask();
+            }
+
+            // 队列空则跳出循环，等待下一次扫描
+            if (CollectionUtils.isEmpty(movingInTasks)) {
+
+                // 走到此处，会满足 DB有可用空间，当文件一直空数据。如果这个过程长期维持，则说明某些地方产生了异常导致判定失准，需要及时止损
+                if (lastExternalPendingEmptyTime < 0) {
+                    lastExternalPendingEmptyTime = System.currentTimeMillis();
+                }
+
+                // 超时机制，处理：DB 存在可导入空间但长期无法拉到数据，同时 externalPendingRecordNum 一直非0导致任务无法判定结束的情况
+                long offset = System.currentTimeMillis() - lastExternalPendingEmptyTime;
+                if (offset > MAX_EXTERNAL_PENDING_WAIT_TIME) {
+                    log.warn("[SwapTaskPersistenceService-{}] [moveInPendingTask] Unable to get tasks from external files for a long time, unexpected things may have happened(lastExternalPendingEmptyTime: {}, offsetFromNow: {}). System will reset externalPendingRecordNum so that the task can end(before reset externalPendingRecordNum: {}).", instanceId, lastExternalPendingEmptyTime, offset, externalPendingRecordNum);
+                    externalPendingRecordNum.reset();
+                    return false;
+                }
+
+                log.debug("[SwapTaskPersistenceService-{}] [moveInPendingTask] readPendingTask from external is empty, finished this loop!", instanceId);
+                return false;
+            }
+
+            // 一旦读取到数据就重置计时器
+            lastExternalPendingEmptyTime = -1;
+
+            int taskNum = movingInTasks.size();
+            if (persistTask2Db(movingInTasks)) {
+                movingInTasks.clear();
+            } else {
+                // 父任务重试时会重复提交子任务，已经在数据库里的不需要再写入，否则这一批永远写不进去
+                skipSavedTasks(movingInTasks);
+            }
+
+            int movedNum = taskNum - movingInTasks.size();
+            externalPendingRecordNum.add(-movedNum);
+            log.debug("[SwapTaskPersistenceService-{}] [moveInPendingTask] readPendingTask size: {}, movedNum: {}, currentDbRecordNum: {}, remainExternalPendingRecordNum: {}", instanceId, taskNum, movedNum, dbRecordNum, externalPendingRecordNum);
+
+            // 持久化失败的情况，及时跳出本次循环，等待下次扫描时重试
+            if (movedNum == 0) {
+                log.error("[SwapTaskPersistenceService-{}] [moveInPendingTask] moveIn task failed, will try again later: {}", instanceId, movingInTasks);
+                return false;
+            }
+            return true;
         }
 
-        private void moveOutFinishedTask() {
-
-            while (true) {
-
-                // 一旦启动 SWAP，需要移出更多的数据来灌入
-                long maxRemainNum = maxActiveTaskNum / 2;
-                if (dbRecordNum.sum() <= maxRemainNum) {
-                    return;
-                }
-
-                List<TaskDO> succeedTasks = dbTaskPersistenceService.getTaskByStatus(instanceId, TaskStatus.WORKER_PROCESS_SUCCESS, 100);
-                if (!CollectionUtils.isEmpty(succeedTasks)) {
-                    moveOutDetailFinishedTask(succeedTasks, true);
-                    // 优先搬运成功数据，100% 已固化（失败任务可能还夜长梦多）
-                    continue;
-                }
-
-                List<TaskDO> failedTask = dbTaskPersistenceService.getTaskByStatus(instanceId, TaskStatus.WORKER_PROCESS_FAILED, 100);
-
-                // 还没有已完成任务产生 or 移完了，先整体 finished 跳出循环，等待下个调度周期
-                if (CollectionUtils.isEmpty(failedTask)) {
-                    return;
-                }
-
-                moveOutDetailFinishedTask(failedTask, false);
-            }
+        private void skipSavedTasks(List<TaskDO> tasks) {
+            List<String> taskIds = tasks.stream().map(TaskDO::getTaskId).collect(Collectors.toList());
+            Set<String> savedTaskIds = dbTaskPersistenceService.getTaskByQuery(instanceId, "task_id in" + CommonUtils.getInStringCondition(taskIds))
+                    .stream().map(TaskDO::getTaskId).collect(Collectors.toSet());
+            tasks.removeIf(task -> savedTaskIds.contains(task.getTaskId()));
         }
 
-        private void moveOutDetailFinishedTask(List<TaskDO> tasks, boolean success) {
+        private boolean moveOutFinishedTask() {
+
+            // 一旦启动 SWAP，需要移出更多的数据来灌入
+            long maxRemainNum = maxActiveTaskNum / 2;
+            if (dbRecordNum.sum() <= maxRemainNum) {
+                return false;
+            }
+
+            List<TaskDO> succeedTasks = queryFinishedTask(TaskStatus.WORKER_PROCESS_SUCCESS);
+            if (!CollectionUtils.isEmpty(succeedTasks)) {
+                // 优先搬运成功数据，100% 已固化（失败任务可能还夜长梦多）
+                return moveOutDetailFinishedTask(succeedTasks, true);
+            }
+
+            List<TaskDO> failedTask = queryFinishedTask(TaskStatus.WORKER_PROCESS_FAILED);
+
+            // 还没有已完成任务产生 or 移完了，先整体 finished 跳出循环，等待下个调度周期
+            if (CollectionUtils.isEmpty(failedTask)) {
+                return false;
+            }
+
+            return moveOutDetailFinishedTask(failedTask, false);
+        }
+
+        private List<TaskDO> queryFinishedTask(TaskStatus status) {
+            List<TaskDO> tasks = dbTaskPersistenceService.getTaskByStatus(instanceId, status, 100);
+            // 最终任务需要留在数据库，否则 TaskTracker 会认为还没有创建，导致 reduce 重复执行
+            tasks.removeIf(task -> TaskConstant.LAST_TASK_NAME.equals(task.getTaskName()));
+            return tasks;
+        }
+
+        private boolean moveOutDetailFinishedTask(List<TaskDO> tasks, boolean success) {
 
             String logKey = String.format("[SwapTaskPersistenceService-%d] [moveOut%sTask] ", instanceId, success ? "Success" : "Failed");
 
             boolean persistFinishedTask2ExternalResult = getExternalTaskPersistenceService().persistFinishedTask(tasks);
 
             if (!persistFinishedTask2ExternalResult) {
+                // 结果只存在于数据库，不能删除，等下个调度周期再搬
                 log.warn("{} persistFinishedTask to external failed, skip this stage!", logKey);
+                return false;
             }
 
             LongAdder externalRecord = success ? externalSucceedRecordNum : externalFailedRecordNum;
@@ -344,15 +415,19 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
                 dbRecordNum.add(-moveOutNum);
                 log.debug("{} move task to external successfully(movedNum: {}, currentExternalSucceedNum: {}, currentExternalFailedNum: {}, currentDbRecordNum: {})", logKey, moveOutNum, externalSucceedRecordNum, externalFailedRecordNum, dbRecordNum);
             } else {
-                // DB 删除失败影响不大，reduce 重复而已
-                log.warn("{} persistFinishedTask to external successfully but delete in runtime failed(movedNum: {}, currentExternalSucceedNum: {}, currentExternalFailedNum: {}, currentDbRecordNum: {}), these taskIds may have duplicate results in reduce stage: {}", logKey, moveOutNum, externalSucceedRecordNum, externalFailedRecordNum, dbRecordNum, deleteTaskIds);
+                // DB 删除失败影响不大，下个调度周期会再次移出，reduce 时会去重
+                log.warn("{} persistFinishedTask to external successfully but delete in runtime failed(movedNum: {}, currentExternalSucceedNum: {}, currentExternalFailedNum: {}, currentDbRecordNum: {}), these taskIds will be moved out again: {}", logKey, moveOutNum, externalSucceedRecordNum, externalFailedRecordNum, dbRecordNum, deleteTaskIds);
             }
+            return deleteTasksByTaskIdsResult;
         }
     }
 
     private boolean persistTask2Db(List<TaskDO> taskDOS) {
-        dbRecordNum.add(taskDOS.size());
-        return dbTaskPersistenceService.batchSave(taskDOS);
+        boolean success = dbTaskPersistenceService.batchSave(taskDOS);
+        if (success) {
+            dbRecordNum.add(taskDOS.size());
+        }
+        return success;
     }
 
     private ExternalTaskPersistenceService getExternalTaskPersistenceService() {
@@ -365,8 +440,8 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
             }
 
             // 初始化 SWAP 相关内容
-            this.swapEnabled = true;
             this.externalTaskPersistenceService = new ExternalTaskFileSystemPersistenceService(instanceId, needResult);
+            this.swapEnabled = true;
             new Thread(new YuGong(), "PJ-YuGong-" + instanceId).start();
 
             return externalTaskPersistenceService;

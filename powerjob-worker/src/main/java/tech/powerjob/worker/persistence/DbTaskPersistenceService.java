@@ -4,6 +4,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.RemoteConstant;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.utils.CollectionUtils;
 import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.common.utils.SupplierPlus;
@@ -234,15 +235,15 @@ public class DbTaskPersistenceService implements TaskPersistenceService {
 
     /**
      * 查询所有Task执行结果，reduce阶段 或 postProcess阶段 使用
+     * 查询失败时需要抛出异常，返回空会被当作没有结果，reduce 仍会照常执行
      */
     @Override
     public List<TaskResult> getAllTaskResult(Long instanceId, Long subInstanceId) {
         try {
             return execute(() -> taskDAO.getAllTaskResult(instanceId, subInstanceId), cost -> log.warn("[TaskPersistenceService] [Slow] [{}.{}] getAllTaskResult cost {}ms", instanceId, subInstanceId, cost));
         }catch (Exception e) {
-            log.error("[TaskPersistenceService] getTaskId2ResultMap for instance(id={}) failed.", instanceId, e);
+            throw new PowerJobException("query task results failed for instance: " + instanceId, e);
         }
-        return Lists.newLinkedList();
     }
 
     @Override
