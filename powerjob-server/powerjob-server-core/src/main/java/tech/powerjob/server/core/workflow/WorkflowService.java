@@ -16,6 +16,7 @@ import tech.powerjob.common.request.http.SaveWorkflowNodeRequest;
 import tech.powerjob.common.request.http.SaveWorkflowRequest;
 import tech.powerjob.server.common.SJ;
 import tech.powerjob.common.enums.SwitchableStatus;
+import tech.powerjob.common.enums.WorkflowInstanceStatus;
 import tech.powerjob.server.common.timewheel.holder.InstanceTimeWheelService;
 import tech.powerjob.server.core.scheduler.TimingStrategyService;
 import tech.powerjob.server.core.service.NodeValidateService;
@@ -24,6 +25,7 @@ import tech.powerjob.server.core.workflow.algorithm.WorkflowDAGUtils;
 import tech.powerjob.server.persistence.remote.model.WorkflowInfoDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowNodeInfoDO;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInfoRepository;
+import tech.powerjob.server.persistence.remote.repository.WorkflowInstanceInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowNodeInfoRepository;
 import tech.powerjob.server.remote.server.redirector.DesignateServer;
 
@@ -49,6 +51,8 @@ public class WorkflowService {
     private WorkflowInfoRepository workflowInfoRepository;
     @Resource
     private WorkflowNodeInfoRepository workflowNodeInfoRepository;
+    @Resource
+    private WorkflowInstanceInfoRepository workflowInstanceInfoRepository;
     @Resource
     private NodeValidateService nodeValidateService;
     @Resource
@@ -94,7 +98,8 @@ public class WorkflowService {
             wf.setTimeExpression(null);
         } else {
             LifeCycle lifeCycle = Optional.ofNullable(req.getLifeCycle()).orElse(LifeCycle.EMPTY_LIFE_CYCLE);
-            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(wf.getTimeExpressionType()), wf.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
+            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(wf.getTimeExpressionType()), wf.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd(),
+                    triggerTime -> req.getId() != null && workflowInstanceInfoRepository.existsByWorkflowIdAndStatusInAndExpectedTriggerTime(req.getId(), WorkflowInstanceStatus.GENERALIZED_RUNNING_STATUS, triggerTime));
             wf.setNextTriggerTime(nextValidTime);
         }
         // 新增工作流，需要先 save 一下获取 ID

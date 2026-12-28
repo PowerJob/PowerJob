@@ -305,7 +305,8 @@ public class JobServiceImpl implements JobService {
             jobInfo.setNextTriggerTime(null);
         } else {
             LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
-            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(jobInfo.getTimeExpressionType()), jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd());
+            Long nextValidTime = timingStrategyService.calculateNextTriggerTimeWithInspection(TimeExpressionType.of(jobInfo.getTimeExpressionType()), jobInfo.getTimeExpression(), lifeCycle.getStart(), lifeCycle.getEnd(),
+                    triggerTime -> jobInfo.getId() != null && instanceInfoRepository.existsByJobIdAndStatusInAndExpectedTriggerTime(jobInfo.getId(), InstanceStatus.GENERALIZED_RUNNING_STATUS, triggerTime));
             jobInfo.setNextTriggerTime(nextValidTime);
         }
         // 重写最后修改时间

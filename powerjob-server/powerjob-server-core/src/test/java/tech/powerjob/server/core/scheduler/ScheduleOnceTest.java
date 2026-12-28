@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.stubbing.Answer;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -17,13 +18,19 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import tech.powerjob.common.enums.DispatchStrategy;
+import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.enums.InstanceStatus;
+import tech.powerjob.common.enums.ProcessorType;
 import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.enums.WorkflowInstanceStatus;
 import tech.powerjob.common.enums.WorkflowNodeType;
 import tech.powerjob.common.model.LifeCycle;
 import tech.powerjob.common.model.PEWorkflowDAG;
+import tech.powerjob.common.request.http.SaveJobInfoRequest;
+import tech.powerjob.common.request.http.SaveWorkflowRequest;
 import tech.powerjob.server.core.DispatchService;
 import tech.powerjob.server.core.alarm.AlarmCenter;
 import tech.powerjob.server.core.instance.InstanceLogService;
@@ -31,12 +38,15 @@ import tech.powerjob.server.core.instance.InstanceManager;
 import tech.powerjob.server.core.instance.InstanceService;
 import tech.powerjob.server.core.scheduler.auxiliary.impl.CronTimingStrategyHandler;
 import tech.powerjob.server.core.scheduler.auxiliary.impl.DailyTimeIntervalStrategyHandler;
-import tech.powerjob.server.core.service.JobService;
+import tech.powerjob.server.core.service.NodeValidateService;
 import tech.powerjob.server.core.service.UserService;
 import tech.powerjob.server.core.service.WorkflowNodeHandleService;
+import tech.powerjob.server.core.service.impl.job.JobConverter;
+import tech.powerjob.server.core.service.impl.job.JobServiceImpl;
 import tech.powerjob.server.core.uid.IdGenerateService;
 import tech.powerjob.server.core.workflow.WorkflowInstanceManager;
 import tech.powerjob.server.core.workflow.WorkflowInstanceUpdater;
+import tech.powerjob.server.core.workflow.WorkflowService;
 import tech.powerjob.server.persistence.config.RemoteJpaConfig;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
@@ -49,6 +59,7 @@ import tech.powerjob.server.remote.transporter.ProtocolInfo;
 import tech.powerjob.server.remote.transporter.TransportService;
 import tech.powerjob.server.remote.worker.WorkerClusterQueryService;
 
+import java.text.SimpleDateFormat;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -114,7 +125,8 @@ class ScheduleOnceTest {
     /**
      * Due in the next round, but not before a test is over.
      */
-    private long triggerTime = System.currentTimeMillis() + 25000;
+    private long triggerTime = (System.currentTimeMillis() / 1000 + 25) * 1000;
+    private String cron = CRON;
     private Server server;
 
     @BeforeEach
@@ -257,6 +269,92 @@ class ScheduleOnceTest {
         assertEquals(2, definitionsOfInstances(kind).size());
     }
 
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void aTriggerIsNotRepeatedIfItsDefinitionIsSavedAgain(Kind kind) {
+        cron = dailyAt(triggerTime);
+        save(kind, null);
+        server.schedule(kind);
+
+        // The instance has been created in advance, so the next trigger from now on is the same one.
+        server.saveAgain(kind);
+        server.schedule(kind);
+
+        assertScheduledOnce(kind);
+    }
+
+    @Test
+    void aTriggerIsNotRepeatedIfItsJobIsDisabledAndEnabled() {
+        cron = dailyAt(triggerTime);
+        save(Kind.JOB, null);
+        server.schedule(Kind.JOB);
+
+        Long jobId = jobs.findAll().get(0).getId();
+        server.jobService.disableJob(jobId);
+        server.jobService.enableJob(jobId);
+        server.schedule(Kind.JOB);
+
+        assertScheduledOnce(Kind.JOB);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void aTriggerWithoutInstanceIsNotSkippedWhenItsDefinitionIsSavedAgain(Kind kind) {
+        cron = dailyAt(triggerTime);
+        save(kind, null);
+
+        server.saveAgain(kind);
+        assertEquals(triggerTime, nextTriggerTimeOf(kind));
+        server.schedule(kind);
+
+        assertScheduledOnce(kind);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void allTriggersWhichHaveBeenScheduledInAdvanceAreSkipped(Kind kind) {
+        cron = "0/10 * * * * ?";
+        triggerTime = (System.currentTimeMillis() / 10000 + 1) * 10000;
+        save(kind, null);
+        server.schedule(kind);
+        server.schedule(kind);
+        assertEquals(Arrays.asList(triggerTime, triggerTime + 10000), scheduled(kind));
+
+        server.saveAgain(kind);
+
+        assertEquals(triggerTime + 20000, nextTriggerTimeOf(kind));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void theLastTriggerIsNotRepeatedEither(Kind kind) {
+        cron = dailyAt(triggerTime);
+        LifeCycle lifeCycle = new LifeCycle();
+        lifeCycle.setEnd(triggerTime + 1);
+        save(kind, JSON.toJSONString(lifeCycle));
+        server.schedule(kind);
+
+        server.saveAgain(kind);
+        server.schedule(kind);
+
+        assertEquals(Collections.singletonList(triggerTime), scheduled(kind));
+    }
+
+    @Test
+    void theNewSettingsCanBeAppliedAtOnceByCancelingTheInstance() {
+        cron = dailyAt(triggerTime);
+        save(Kind.JOB, null);
+        server.schedule(Kind.JOB);
+
+        InstanceInfoDO canceled = instances.findAll().get(0);
+        canceled.setStatus(InstanceStatus.CANCELED.getV());
+        instances.saveAndFlush(canceled);
+        server.saveAgain(Kind.JOB);
+        server.schedule(Kind.JOB);
+
+        assertEquals(Arrays.asList(triggerTime, triggerTime), scheduled(Kind.JOB));
+    }
+
     @Test
     void theSameAppliesToDailyIntervals() {
         save(Kind.JOB, null);
@@ -323,13 +421,22 @@ class ScheduleOnceTest {
         assertTrue(late < 600, () -> "late by ms: " + late);
     }
 
+    private static String dailyAt(long time) {
+        return new SimpleDateFormat("s m H * * ?").format(new Date(time));
+    }
+
     private void save(Kind kind, String lifeCycle) {
         JobInfoDO job = new JobInfoDO();
         job.setAppId(APP_ID);
+        job.setJobName("job");
+        job.setExecuteType(ExecuteType.STANDALONE.getV());
+        job.setProcessorType(ProcessorType.BUILT_IN.getV());
+        job.setProcessorInfo("processor");
+        job.setDispatchStrategy(DispatchStrategy.HEALTH_FIRST.getV());
         job.setStatus(SwitchableStatus.ENABLE.getV());
         job.setMaxInstanceNum(0);
         job.setTimeExpressionType(kind == Kind.JOB ? TimeExpressionType.CRON.getV() : TimeExpressionType.WORKFLOW.getV());
-        job.setTimeExpression(CRON);
+        job.setTimeExpression(cron);
         job.setNextTriggerTime(triggerTime);
         job.setLifecycle(lifeCycle);
         jobs.saveAndFlush(job);
@@ -347,10 +454,11 @@ class ScheduleOnceTest {
         nodes.saveAndFlush(node);
         WorkflowInfoDO workflow = new WorkflowInfoDO();
         workflow.setAppId(APP_ID);
+        workflow.setWfName("workflow");
         workflow.setStatus(SwitchableStatus.ENABLE.getV());
         workflow.setMaxWfInstanceNum(0);
         workflow.setTimeExpressionType(TimeExpressionType.CRON.getV());
-        workflow.setTimeExpression(CRON);
+        workflow.setTimeExpression(cron);
         workflow.setNextTriggerTime(triggerTime);
         workflow.setLifecycle(lifeCycle);
         workflow.setPeDAG(JSON.toJSONString(new PEWorkflowDAG(Collections.singletonList(new PEWorkflowDAG.Node(node.getId())), Collections.emptyList())));
@@ -423,6 +531,8 @@ class ScheduleOnceTest {
         private final AlarmCenter alarms = mock(AlarmCenter.class);
         private final CompletableFuture<Long> dispatchedAt = new CompletableFuture<>();
         private final PowerScheduleService scheduler;
+        private final JobServiceImpl jobService;
+        private final WorkflowService workflowService = new WorkflowService();
         /**
          * Every write of this repository fails.
          */
@@ -461,8 +571,15 @@ class ScheduleOnceTest {
             WorkflowInstanceUpdater updater = new WorkflowInstanceUpdater(transactions, wfInstanceRepository);
             WorkflowInstanceManager workflowInstanceManager = new WorkflowInstanceManager(alarms, ids, jobRepository, userService, workflowRepository, wfInstanceRepository,
                     nodes, instanceRepository, mock(WorkflowNodeHandleService.class), updater);
+            TimingStrategyService timing = new TimingStrategyService(Arrays.asList(new CronTimingStrategyHandler(), new DailyTimeIntervalStrategyHandler()));
+            jobService = new JobServiceImpl(instanceService, dispatcher, jobRepository, instanceRepository, timing);
+            ReflectionTestUtils.setField(workflowService, "workflowInfoRepository", workflowRepository);
+            ReflectionTestUtils.setField(workflowService, "workflowNodeInfoRepository", nodes);
+            ReflectionTestUtils.setField(workflowService, "workflowInstanceInfoRepository", wfInstanceRepository);
+            ReflectionTestUtils.setField(workflowService, "nodeValidateService", mock(NodeValidateService.class));
+            ReflectionTestUtils.setField(workflowService, "timingStrategyService", timing);
             scheduler = new PowerScheduleService(transport, dispatcher, instanceService, workflowInstanceManager, apps, jobRepository, workflowRepository, instanceRepository,
-                    mock(JobService.class), new TimingStrategyService(Arrays.asList(new CronTimingStrategyHandler(), new DailyTimeIntervalStrategyHandler())), updater);
+                    jobService, timing, updater);
         }
 
         private void schedule(Kind kind) {
@@ -471,6 +588,25 @@ class ScheduleOnceTest {
             } else {
                 scheduler.scheduleCronWorkflow();
             }
+        }
+
+        /**
+         * The user saves the definition without changing anything, except that it is enabled.
+         */
+        private void saveAgain(Kind kind) {
+            if (kind == Kind.JOB) {
+                SaveJobInfoRequest request = JobConverter.convertJobInfoDO2SaveJobInfoRequest(jobs.findAll().get(0));
+                request.setEnable(true);
+                jobService.saveJob(request);
+                return;
+            }
+            WorkflowInfoDO workflow = workflows.findAll().get(0);
+            SaveWorkflowRequest request = new SaveWorkflowRequest();
+            BeanUtils.copyProperties(workflow, request, "notifyUserIds");
+            request.setTimeExpressionType(TimeExpressionType.of(workflow.getTimeExpressionType()));
+            request.setLifeCycle(LifeCycle.parse(workflow.getLifecycle()));
+            request.setDag(JSON.parseObject(workflow.getPeDAG(), PEWorkflowDAG.class));
+            new TransactionTemplate(transactions).execute(status -> workflowService.saveWorkflow(request));
         }
 
         private <T> T repository(Class<T> type, T real) {
