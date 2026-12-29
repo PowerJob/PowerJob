@@ -640,6 +640,24 @@ class ParentTaskFailureTest {
         assertEquals(3, database.countTasks(INSTANCE_ID, TaskStatus.WAITING_DISPATCH));
     }
 
+    /**
+     * A worker which has been idle for 2 minutes says so. If it still has tasks, it has never received them, or their results are lost.
+     */
+    @Test
+    void unfinishedTasksOfAnIdleWorkerAreExecutedAgain() {
+        startAndExecuteRootTask();
+        assertTrue(map(ROOT_TASK_ID, 2));
+        report(ROOT_TASK_ID, TaskStatus.WORKER_PROCESS_SUCCESS, "");
+        assertEquals(Arrays.asList("0.0", "0.1"), dispatchWaitingTasks());
+        report("0.0", TaskStatus.WORKER_PROCESS_SUCCESS, "");
+
+        ProcessorTrackerStatusReportReq idle = ProcessorTrackerStatusReportReq.buildIdleReport(INSTANCE_ID);
+        idle.setAddress(WORKER);
+        tracker.join().receiveProcessorTrackerHeartbeat(idle);
+
+        assertEquals(Collections.singletonList("0.1"), dispatchWaitingTasks());
+    }
+
     @Test
     void successOfALostWorkerCountsIfItsTaskHasNotBeenRestartedYet() {
         startAndExecuteRootTask();
