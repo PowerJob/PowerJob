@@ -1,6 +1,7 @@
 package tech.powerjob.remote.mu;
 
 import io.netty.channel.Channel;
+import io.netty.util.AttributeKey;
 import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.serialize.JsonUtils;
 import tech.powerjob.remote.framework.base.Address;
@@ -19,6 +20,11 @@ import java.util.concurrent.ConcurrentMap;
 @Slf4j
 public class ChannelManager {
 
+    /**
+     * The worker address for which a channel has been registered
+     */
+    private static final AttributeKey<String> WORKER_KEY = AttributeKey.valueOf(ChannelManager.class, "WORKER_KEY");
+
     private final ConcurrentMap<String, Channel> workerChannels = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, CompletableFuture<Object>> pendingRequests = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Class<?>> requestResponseTypes = new ConcurrentHashMap<>();
@@ -31,6 +37,14 @@ public class ChannelManager {
     public void registerWorkerChannel(Address workerAddress, Channel channel) {
         String key = workerAddress.getHost() + ":" + workerAddress.getPort();
         workerChannels.put(key, channel);
+        // Every heartbeat registers the channel again, but its listener must only be added once
+        if (key.equals(channel.attr(WORKER_KEY).getAndSet(key))) {
+            // The listener has already run if the channel is closed
+            if (!channel.isOpen()) {
+                workerChannels.remove(key, channel);
+            }
+            return;
+        }
         log.info("[ChannelManager] Registered worker channel: {}", key);
         
         // Remove channel when it becomes inactive
