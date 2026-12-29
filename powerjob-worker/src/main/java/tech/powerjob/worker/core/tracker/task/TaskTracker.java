@@ -117,7 +117,7 @@ public abstract class TaskTracker {
     public abstract InstanceDetail fetchRunningStatus(ServerQueryInstanceStatusReq req);
 
 
-    public static void reportCreateErrorToServer(ServerScheduleJobReq req, WorkerRuntime workerRuntime, Exception e) {
+    public static void reportCreateErrorToServer(ServerScheduleJobReq req, WorkerRuntime workerRuntime, Throwable e) {
         log.warn("[TaskTracker-{}] create TaskTracker from request({}) failed.", req.getInstanceId(), req, e);
         // 直接发送失败请求
         TaskTrackerReportInstanceStatusReq response = new TaskTrackerReportInstanceStatusReq();

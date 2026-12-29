@@ -27,6 +27,7 @@ import tech.powerjob.worker.log.OmsLoggerFactory;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -100,21 +101,21 @@ public class LightTaskTracker extends TaskTracker {
             // 初始延迟加入随机值，避免在高并发场景下所有请求集中在一个时间段
             long initDelay = RandomUtils.nextInt(5000, 10000);
             // 上报任务状态
-            statusReportScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleWithFixedDelay(new SafeRunnableWrapper(this::checkAndReportStatus), initDelay, delay, TimeUnit.MILLISECONDS);
+            statusReportScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleWithFixedDelay(untilDestroyed(this::checkAndReportStatus), initDelay, delay, TimeUnit.MILLISECONDS);
             // 超时控制
             if (instanceInfo.getInstanceTimeoutMS() != Integer.MAX_VALUE) {
                 if (instanceInfo.getInstanceTimeoutMS() < 1000L) {
-                    timeoutCheckScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleAtFixedRate(new SafeRunnableWrapper(this::timeoutCheck), instanceInfo.getInstanceTimeoutMS(), instanceInfo.getInstanceTimeoutMS() / 10, TimeUnit.MILLISECONDS);
+                    timeoutCheckScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleAtFixedRate(untilDestroyed(this::timeoutCheck), instanceInfo.getInstanceTimeoutMS(), instanceInfo.getInstanceTimeoutMS() / 10, TimeUnit.MILLISECONDS);
                 } else {
                     // 执行时间超过 1 s 的任务，超时检测最小颗粒度为 1 s
-                    timeoutCheckScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleAtFixedRate(new SafeRunnableWrapper(this::timeoutCheck), instanceInfo.getInstanceTimeoutMS(), 1000L, TimeUnit.MILLISECONDS);
+                    timeoutCheckScheduledFuture = workerRuntime.getExecutorManager().getLightweightTaskStatusCheckExecutor().scheduleAtFixedRate(untilDestroyed(this::timeoutCheck), instanceInfo.getInstanceTimeoutMS(), 1000L, TimeUnit.MILLISECONDS);
                 }
             } else {
                 timeoutCheckScheduledFuture = null;
             }
             // 提交任务到线程池
             processFuture = workerRuntime.getExecutorManager().getLightweightTaskExecutorService().submit(this::processTask);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.error("[TaskTracker-{}] fail to create TaskTracker for req:{} ", instanceId, req);
             destroy();
             throw e;
@@ -131,7 +132,7 @@ public class LightTaskTracker extends TaskTracker {
     public static LightTaskTracker create(ServerScheduleJobReq req, WorkerRuntime workerRuntime) {
         try {
             return new LightTaskTracker(req, workerRuntime);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             reportCreateErrorToServer(req, workerRuntime, e);
         }
         return null;
@@ -325,6 +326,19 @@ public class LightTaskTracker extends TaskTracker {
         reportInstanceStatusReq.setInstanceStatus(InstanceStatus.RUNNING.getV());
         log.info("[TaskTracker-{}] report status({}) success,real status is {}", instanceId, reportInstanceStatusReq, status);
         TransportUtils.ttReportInstanceStatus(reportInstanceStatusReq, workerRuntime.getServerDiscoveryService().getCurrentServerAddress(), workerRuntime.getTransporter());
+    }
+
+    /**
+     * 提交周期任务时，如果无法创建线程，会抛出 Error，但任务已经入队，而且拿不到 future，无法取消。因此销毁后由任务自己抛出异常，让线程池不再执行它
+     */
+    private Runnable untilDestroyed(Runnable check) {
+        Runnable safeCheck = new SafeRunnableWrapper(check);
+        return () -> {
+            if (destroyFlag.get()) {
+                throw new CancellationException();
+            }
+            safeCheck.run();
+        };
     }
 
     private void timeoutCheck() {

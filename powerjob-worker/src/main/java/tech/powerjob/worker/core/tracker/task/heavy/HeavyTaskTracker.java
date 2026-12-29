@@ -107,7 +107,13 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         segmentLock = new SegmentLock(UPDATE_CONCURRENCY);
 
         // 子类自定义初始化操作
-        initTaskTracker(req);
+        try {
+            initTaskTracker(req);
+        } catch (Throwable t) {
+            // 清理已经启动的线程和已经写入的根任务，否则会一直上报运行中，重新派发时根任务也会冲突
+            destroy();
+            throw t;
+        }
 
         log.info("[TaskTracker-{}] create TaskTracker successfully.", instanceId);
     }
@@ -132,7 +138,7 @@ public abstract class HeavyTaskTracker extends TaskTracker {
                 default:
                     return new CommonTaskTracker(req, workerRuntime);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             reportCreateErrorToServer(req, workerRuntime, e);
         }
         return null;
@@ -397,7 +403,10 @@ public abstract class HeavyTaskTracker extends TaskTracker {
         // 0. 关闭线程池，线程完成手头的操作后会自行退出，不能使用 shutdownNow()
         //    1) 任务正常结束时，destroy 方法就在 scheduledPool 的线程中执行，强行关闭会打断 destroy 的执行
         //    2) 中断正在读写数据库文件的线程，会导致 H2 关闭整个数据库，影响该 worker 上的所有重量级任务 GitHub#1179
-        scheduledPool.shutdown();
+        //    3) 创建失败时，线程池可能还没有创建
+        if (scheduledPool != null) {
+            scheduledPool.shutdown();
+        }
 
         // 1. 通知 ProcessorTracker 释放资源
         TaskTrackerStopInstanceReq stopRequest = new TaskTrackerStopInstanceReq();

@@ -26,7 +26,11 @@ public class HeavyTaskTrackerManager {
     }
 
     public static HeavyTaskTracker removeTaskTracker(Long instanceId) {
-        return INSTANCE_ID_2_TASK_TRACKER.remove(instanceId);
+        // 不能去掉这个判断：创建失败时会在 computeIfAbsent 中调用该方法，直接 remove 会死锁，见 LightTaskTrackerManager
+        if (INSTANCE_ID_2_TASK_TRACKER.containsKey(instanceId)) {
+            return INSTANCE_ID_2_TASK_TRACKER.remove(instanceId);
+        }
+        return null;
     }
 
     public static void atomicCreateTaskTracker(Long instanceId, Function<Long, HeavyTaskTracker> creator) {
