@@ -40,7 +40,7 @@ class PowerJobRemoteEngineCloseTest {
     }
 
     /**
-     * A proxy, not a subclass: CSInitializerFactory instantiates every subclass on the classpath, tests included
+     * A proxy, not a subclass: if CSInitializerFactory doesn't find a type by its name, it instantiates every subclass on the classpath, tests included, and fails if one has no default constructor.
      */
     private static CSInitializer closingWith(Closeable action) {
         return (CSInitializer) Proxy.newProxyInstance(CSInitializer.class.getClassLoader(), new Class<?>[]{CSInitializer.class},
