@@ -50,6 +50,10 @@ public class DingTalkAlarmService implements Alarmable {
         if (dingTalkUtils == null) {
             return;
         }
+        if (!dingTalkUtils.isAvailable()) {
+            log.warn("[DingTalkAlarmService] no accessToken, ignore the alarm: {}", alarm.fetchTitle());
+            return;
+        }
         Set<String> userIds = Sets.newHashSet();
         targetUserList.forEach(user -> {
             String phone = user.getPhone();
@@ -108,7 +112,12 @@ public class DingTalkAlarmService implements Alarmable {
         this.agentId = Long.valueOf(agentId);
         dingTalkUtils = new DingTalkUtils(appKey, appSecret);
         mobile2UserIdCache = CacheBuilder.newBuilder().maximumSize(CACHE_SIZE).softValues().build();
-        log.info("[DingTalkAlarmService] init DingTalkAlarmService successfully!");
+        if (dingTalkUtils.isAvailable()) {
+            log.info("[DingTalkAlarmService] init DingTalkAlarmService successfully!");
+        } else {
+            // 钉钉不可用只影响钉钉告警，不能让 server 无法启动
+            log.error("[DingTalkAlarmService] fetch accessToken failed, please check the network and your appKey & appSecret. DingTalk alarms are ignored until it succeeds, it will be retried every 10 minutes.");
+        }
     }
 
 }

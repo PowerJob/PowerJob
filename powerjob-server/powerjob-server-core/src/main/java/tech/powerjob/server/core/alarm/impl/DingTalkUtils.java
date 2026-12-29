@@ -16,8 +16,7 @@ import org.springframework.http.HttpMethod;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -30,41 +29,56 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 public class DingTalkUtils implements Closeable {
 
-    private String accessToken;
+    private volatile String accessToken;
 
     private final DingTalkClient sendMsgClient;
     private final DingTalkClient accessTokenClient;
     private final DingTalkClient userIdClient;
-    private final ScheduledExecutorService scheduledPool;
+    private final ScheduledThreadPoolExecutor scheduledPool;
 
     private static final long FLUSH_ACCESS_TOKEN_RATE = 6000;
+    /**
+     * 获取失败后的重试间隔，AccessToken 过期前还能再试一次
+     */
+    private static final long RETRY_ACCESS_TOKEN_RATE = 600;
     private static final String GET_TOKEN_URL = "https://oapi.dingtalk.com/gettoken";
     private static final String SEND_URL = "https://oapi.dingtalk.com/topapi/message/corpconversation/asyncsend_v2";
     private static final String GET_USER_ID_URL = "https://oapi.dingtalk.com/user/get_by_mobile";
 
 
     public DingTalkUtils(String appKey, String appSecret) {
+        this(new DefaultDingTalkClient(GET_TOKEN_URL), appKey, appSecret);
+    }
+
+    DingTalkUtils(DingTalkClient accessTokenClient, String appKey, String appSecret) {
 
         this.sendMsgClient = new DefaultDingTalkClient(SEND_URL);
-        this.accessTokenClient = new DefaultDingTalkClient(GET_TOKEN_URL);
+        this.accessTokenClient = accessTokenClient;
         this.userIdClient = new DefaultDingTalkClient(GET_USER_ID_URL);
 
-        refreshAccessToken(appKey, appSecret);
+        scheduledPool = new ScheduledThreadPoolExecutor(1);
+        keepAccessTokenFresh(appKey, appSecret);
+    }
 
-        if (StringUtils.isEmpty(accessToken)) {
-            throw new PowerJobException("fetch AccessToken failed, please check your appKey & appSecret");
-        }
+    /**
+     * 是否已经获取到 AccessToken，没有则无法调用其他接口
+     */
+    public boolean isAvailable() {
+        return accessToken != null;
+    }
 
-        scheduledPool = Executors.newSingleThreadScheduledExecutor();
-        scheduledPool.scheduleAtFixedRate(() -> refreshAccessToken(appKey, appSecret), FLUSH_ACCESS_TOKEN_RATE, FLUSH_ACCESS_TOKEN_RATE, TimeUnit.SECONDS);
+    private void keepAccessTokenFresh(String appKey, String appSecret) {
+        long delay = refreshAccessToken(appKey, appSecret) ? FLUSH_ACCESS_TOKEN_RATE : RETRY_ACCESS_TOKEN_RATE;
+        scheduledPool.schedule(() -> keepAccessTokenFresh(appKey, appSecret), delay, TimeUnit.SECONDS);
     }
 
     /**
      * 获取 AccessToken，AccessToken 是调用其他接口的基础，有效期 7200 秒，需要不断刷新
      * @param appKey 应用 appKey
      * @param appSecret 应用 appSecret
+     * @return 是否成功
      */
-    private void refreshAccessToken(String appKey, String appSecret) {
+    private boolean refreshAccessToken(String appKey, String appSecret) {
         try {
             OapiGettokenRequest req = new OapiGettokenRequest();
             req.setAppkey(appKey);
@@ -72,14 +86,16 @@ public class DingTalkUtils implements Closeable {
             req.setHttpMethod(HttpMethod.GET.name());
             OapiGettokenResponse rsp = accessTokenClient.execute(req);
 
-            if (rsp.isSuccess()) {
+            if (rsp.isSuccess() && !StringUtils.isEmpty(rsp.getAccessToken())) {
                 accessToken = rsp.getAccessToken();
+                return true;
             }else {
                 log.warn("[DingTalkUtils] flush accessToken failed with req({}),code={},msg={}.", req.getTextParams(), rsp.getErrcode(), rsp.getErrmsg());
             }
         } catch (Throwable e) {
             log.warn("[DingTalkUtils] flush accessToken failed.", e);
         }
+        return false;
     }
 
     public String fetchUserIdByMobile(String mobile) throws Exception {
