@@ -12,8 +12,11 @@ import tech.powerjob.worker.common.utils.PowerFileUtils;
 
 import javax.sql.DataSource;
 import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileLock;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 数据库连接管理
@@ -26,8 +29,21 @@ public class ConnectionFactory {
 
     private volatile DataSource dataSource;
 
-    private final String H2_PATH = PowerFileUtils.workspace() + "/h2/" + CommonUtils.genUUID() + "/";
-    private final String DISK_JDBC_URL = String.format("jdbc:h2:file:%spowerjob_worker_db;DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false", H2_PATH);
+    private static final String DB_NAME = "powerjob_worker_db";
+    /**
+     * 数据库文件超过该时间没有修改才会清理，避免误删其他 worker 正在创建的数据库
+     */
+    private static final long LEFTOVER_MIN_AGE_MS = TimeUnit.HOURS.toMillis(1);
+
+    /**
+     * 当前进程正在使用的数据库目录。使用系统属性而不是静态变量，因为同一进程里的 worker 可能由不同的类加载器加载（比如 Tomcat 部署多个应用）
+     */
+    private static final String IN_USE_KEY_PREFIX = "powerjob.worker.h2.in-use.";
+
+    private final String H2_BASE_PATH = PowerFileUtils.workspace() + "/h2/";
+    private final String H2_DIRECTORY_NAME = CommonUtils.genUUID();
+    private final String H2_PATH = H2_BASE_PATH + H2_DIRECTORY_NAME + "/";
+    private final String DISK_JDBC_URL = String.format("jdbc:h2:file:%s" + DB_NAME + ";DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false", H2_PATH);
     private final String MEMORY_JDBC_URL = String.format("jdbc:h2:mem:%spowerjob_worker_db;DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false", H2_PATH);
 
     public Connection getConnection() throws SQLException {
@@ -41,6 +57,11 @@ public class ConnectionFactory {
 
         // 兼容单元测试，否则没办法单独测试 DAO 层了
         strategy = strategy == null ? StoreStrategy.DISK : strategy;
+
+        if (strategy == StoreStrategy.DISK) {
+            System.setProperty(IN_USE_KEY_PREFIX + H2_DIRECTORY_NAME, "true");
+            deleteLeftovers();
+        }
 
         HikariConfig config = new HikariConfig();
         config.setDriverClassName(Driver.class.getName());
@@ -60,6 +81,43 @@ public class ConnectionFactory {
             log.info("[PowerDatasource] delete worker db file[{}] on JVM exit successfully", H2_PATH);
         }catch (Throwable t) {
             log.warn("[PowerDatasource] delete file on JVM exit failed: {}", H2_PATH, t);
+        }
+    }
+
+    /**
+     * worker 被强制结束（比如 kill -9）时来不及删除数据库文件，由之后启动的 worker 清理
+     */
+    private void deleteLeftovers() {
+        try {
+            File[] directories = new File(H2_BASE_PATH).listFiles(File::isDirectory);
+            if (directories == null) {
+                return;
+            }
+            for (File directory : directories) {
+                // 不能打开当前进程正在使用的文件：在 POSIX 系统上，关闭时会释放整个进程对该文件持有的锁
+                if (System.getProperty(IN_USE_KEY_PREFIX + directory.getName()) != null) {
+                    continue;
+                }
+                File dbFile = new File(directory, DB_NAME + ".mv.db");
+                if (dbFile.isFile() && System.currentTimeMillis() - dbFile.lastModified() > LEFTOVER_MIN_AGE_MS && !isInUse(dbFile)) {
+                    boolean deleted = FileUtils.deleteQuietly(directory);
+                    log.info("[PowerDatasource] delete worker db file[{}] left by a killed worker, success: {}", directory, deleted);
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[PowerDatasource] delete the db files left by killed workers failed", t);
+        }
+    }
+
+    /**
+     * H2 使用期间一直持有数据库文件的锁，进程无论如何退出，操作系统都会释放
+     */
+    private static boolean isInUse(File dbFile) {
+        try (RandomAccessFile file = new RandomAccessFile(dbFile, "rw"); FileLock lock = file.getChannel().tryLock()) {
+            return lock == null;
+        } catch (Exception e) {
+            // 无法判断，不删除
+            return true;
         }
     }
 
