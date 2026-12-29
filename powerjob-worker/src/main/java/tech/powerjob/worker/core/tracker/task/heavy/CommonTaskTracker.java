@@ -329,7 +329,7 @@ public class CommonTaskTracker extends HeavyTaskTracker {
         public void run() {
             try {
                 innerRun();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.warn("[TaskTracker-{}] status checker execute failed, please fix the bug (@tjq)!", instanceId, e);
             }
         }

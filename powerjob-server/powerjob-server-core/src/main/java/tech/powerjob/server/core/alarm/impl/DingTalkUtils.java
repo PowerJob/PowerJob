@@ -77,7 +77,7 @@ public class DingTalkUtils implements Closeable {
             }else {
                 log.warn("[DingTalkUtils] flush accessToken failed with req({}),code={},msg={}.", req.getTextParams(), rsp.getErrcode(), rsp.getErrmsg());
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DingTalkUtils] flush accessToken failed.", e);
         }
     }

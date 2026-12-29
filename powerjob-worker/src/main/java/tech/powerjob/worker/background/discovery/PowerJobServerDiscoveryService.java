@@ -131,7 +131,7 @@ public class PowerJobServerDiscoveryService implements ServerDiscoveryService {
         timingPool.scheduleAtFixedRate(() -> {
                     try {
                         this.currentServerAddress = discovery();
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         log.error("[PowerDiscovery] fail to discovery server!", e);
                     }
                 }

@@ -76,7 +76,7 @@ public class CoreScheduleTaskManager implements InitializingBean, DisposableBean
                 } catch (InterruptedException e) {
                     log.warn("[{}] task has been interrupted!", taskName, e);
                     break;
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     log.error("[{}] task failed!", taskName, e);
                 }
             }

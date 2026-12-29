@@ -23,7 +23,7 @@ public class SafeRunnableWrapper implements Runnable {
   public void run() {
     try {
       runnable.run();
-    } catch (Exception e) {
+    } catch (Throwable e) {
       log.error("[SafeRunnableWrapper] run failed", e);
     }
   }

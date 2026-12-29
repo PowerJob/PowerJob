@@ -67,7 +67,7 @@ public class TransportUtils {
     public static boolean reliablePtReportTask(ProcessorReportTaskStatusReq req, String address, WorkerRuntime workerRuntime) {
         try {
             return reliableAsk(ServerType.WORKER, WTT_PATH, WTT_HANDLER_REPORT_TASK_STATUS, address, req, workerRuntime.getTransporter()).isSuccess();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[PowerJobTransport] reliablePtReportTask failed: {}", req, e);
             return false;
         }
