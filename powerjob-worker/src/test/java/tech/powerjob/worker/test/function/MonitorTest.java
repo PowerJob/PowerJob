@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
-import java.lang.management.OperatingSystemMXBean;
 import java.util.Collections;
 import java.util.List;
 
@@ -21,21 +20,7 @@ import java.util.List;
  */
 public class MonitorTest {
 
-    private static final OperatingSystemMXBean osMXBean = ManagementFactory.getOperatingSystemMXBean();
     private static final Runtime runtime = Runtime.getRuntime();
-
-    @Test
-    public void testGetSystemLoadAverage() {
-        for (int i = 0; i < 10000; i++) {
-            double average = osMXBean.getSystemLoadAverage();
-            System.out.println(average);
-            System.out.println(average / osMXBean.getAvailableProcessors());
-            try {
-                Thread.sleep(1000);
-            }catch (Exception ignore) {
-            }
-        }
-    }
 
     @Test
     public void testListDisk() {
