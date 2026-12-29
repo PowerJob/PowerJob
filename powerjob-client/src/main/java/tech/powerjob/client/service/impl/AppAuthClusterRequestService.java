@@ -55,6 +55,10 @@ abstract class AppAuthClusterRequestService extends ClusterRequestService {
         if (Boolean.TRUE.toString().equalsIgnoreCase(authStatus)) {
             return httpResponse.getResponse();
         }
+        // 代理可能去掉 auth header，此时无法得知鉴权结果，但响应成功说明请求已经执行，重发会执行两次
+        if (StringUtils.isEmpty(authStatus) && isSuccessResult(httpResponse.getResponse())) {
+            return httpResponse.getResponse();
+        }
 
         // 否则请求无效，刷新鉴权后重新请求
         log.warn("[PowerJobClient] auth failed[authStatus: {}], try to refresh the auth info", authStatus);
@@ -63,6 +67,14 @@ abstract class AppAuthClusterRequestService extends ClusterRequestService {
 
         // 只要请求不失败，直接返回（如果鉴权失败则返回鉴权错误信息，server 保证 response 永远非空）
         return httpResponse.getResponse();
+    }
+
+    private static boolean isSuccessResult(String response) {
+        try {
+            return JSONObject.parseObject(response).getBooleanValue("success");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private HttpResponse doRequest(String path, PowerRequestBody powerRequestBody) {
