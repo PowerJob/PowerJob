@@ -1,5 +1,6 @@
 package tech.powerjob.server.persistence.config;
 
+import org.hibernate.cfg.AvailableSettings;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.orm.jpa.HibernateProperties;
 import org.springframework.boot.autoconfigure.orm.jpa.HibernateSettings;
@@ -8,11 +9,13 @@ import org.springframework.boot.orm.jpa.EntityManagerFactoryBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.env.Environment;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import tech.powerjob.server.common.PowerJobServerConfigKey;
 
 import javax.sql.DataSource;
 import java.util.Map;
@@ -44,9 +47,10 @@ public class RemoteJpaConfig {
      * spring.jpa.open-in-view=false
      * spring.jpa.hibernate.ddl-auto=update
      *
+     * @param tablePrefix 表前缀
      * @return 配置Map
      */
-    private static Map<String, Object> genDatasourceProperties() {
+    private static Map<String, Object> genDatasourceProperties(String tablePrefix) {
 
         JpaProperties jpaProperties = new JpaProperties();
         jpaProperties.setOpenInView(false);
@@ -55,16 +59,17 @@ public class RemoteJpaConfig {
         HibernateProperties hibernateProperties = new HibernateProperties();
         hibernateProperties.setDdlAuto("update");
 
-        // 配置JPA自定义表名称策略
-        hibernateProperties.getNaming().setPhysicalStrategy(PowerJobPhysicalNamingStrategy.class.getName());
         HibernateSettings hibernateSettings = new HibernateSettings();
-        return hibernateProperties.determineHibernateProperties(jpaProperties.getProperties(), hibernateSettings);
+        Map<String, Object> properties = hibernateProperties.determineHibernateProperties(jpaProperties.getProperties(), hibernateSettings);
+        // 配置JPA自定义表名称策略
+        properties.put(AvailableSettings.PHYSICAL_NAMING_STRATEGY, new PowerJobPhysicalNamingStrategy(tablePrefix));
+        return properties;
     }
 
     @Primary
     @Bean(name = "remoteEntityManagerFactory")
-    public LocalContainerEntityManagerFactoryBean initRemoteEntityManagerFactory(@Qualifier("omsRemoteDatasource") DataSource omsRemoteDatasource,@Qualifier("multiDatasourceProperties") MultiDatasourceProperties properties, EntityManagerFactoryBuilder builder) {
-        Map<String, Object> datasourceProperties = genDatasourceProperties();
+    public LocalContainerEntityManagerFactoryBean initRemoteEntityManagerFactory(@Qualifier("omsRemoteDatasource") DataSource omsRemoteDatasource,@Qualifier("multiDatasourceProperties") MultiDatasourceProperties properties, EntityManagerFactoryBuilder builder, Environment environment) {
+        Map<String, Object> datasourceProperties = genDatasourceProperties(environment.getProperty(PowerJobServerConfigKey.TABLE_PREFIX));
         datasourceProperties.putAll(properties.getRemote().getHibernate().getProperties());
         return builder
                 .dataSource(omsRemoteDatasource)

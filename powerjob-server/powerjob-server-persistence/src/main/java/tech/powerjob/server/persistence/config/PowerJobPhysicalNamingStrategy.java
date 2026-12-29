@@ -1,7 +1,5 @@
 package tech.powerjob.server.persistence.config;
 
-import tech.powerjob.server.common.PowerJobServerConfigKey;
-import tech.powerjob.server.common.utils.PropertyUtils;
 import org.hibernate.boot.model.naming.Identifier;
 import org.hibernate.engine.jdbc.env.spi.JdbcEnvironment;
 import org.springframework.boot.orm.jpa.hibernate.SpringPhysicalNamingStrategy;
@@ -24,6 +22,11 @@ import java.io.Serializable;
  */
 public class PowerJobPhysicalNamingStrategy extends SpringPhysicalNamingStrategy implements Serializable {
 
+    private final String tablePrefix;
+
+    public PowerJobPhysicalNamingStrategy(String tablePrefix) {
+        this.tablePrefix = tablePrefix;
+    }
 
     /**
      * 映射物理表名称，如：把实体表 AppInfoDO 的 DO 去掉，再加上表前缀
@@ -34,8 +37,6 @@ public class PowerJobPhysicalNamingStrategy extends SpringPhysicalNamingStrategy
      */
     @Override
     public Identifier toPhysicalTableName(Identifier name, JdbcEnvironment jdbcEnvironment) {
-
-        String tablePrefix = PropertyUtils.getProperties().getProperty(PowerJobServerConfigKey.TABLE_PREFIX);
 
         String text = name.getText();
         String noDOText = StringUtils.endsWithIgnoreCase(text, "do") ? text.substring(0, text.length() - 2) : text;

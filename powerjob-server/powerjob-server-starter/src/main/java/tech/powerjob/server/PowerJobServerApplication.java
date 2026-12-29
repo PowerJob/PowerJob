@@ -1,6 +1,5 @@
 package tech.powerjob.server;
 
-import tech.powerjob.server.common.utils.PropertyUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -39,7 +38,6 @@ public class PowerJobServerApplication {
 
     private static void pre() {
         log.info(TIPS);
-        PropertyUtils.init();
     }
 
 }
