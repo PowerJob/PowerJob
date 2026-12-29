@@ -56,15 +56,20 @@ public class MuConnectionManager {
             return CompletableFuture.completedFuture(existingChannel);
         }
 
-        // Check if there's already a pending connection
-        CompletableFuture<Channel> pendingConnection = pendingConnections.get(key);
+        // Only one caller creates the connection, the others share it
+        CompletableFuture<Channel> connectionFuture = new CompletableFuture<>();
+        CompletableFuture<Channel> pendingConnection = pendingConnections.putIfAbsent(key, connectionFuture);
         if (pendingConnection != null) {
             return pendingConnection;
         }
 
-        // Create new connection
-        CompletableFuture<Channel> connectionFuture = new CompletableFuture<>();
-        pendingConnections.put(key, connectionFuture);
+        // Another caller may have finished connecting between the two checks above
+        existingChannel = serverConnections.get(key);
+        if (existingChannel != null && existingChannel.isActive()) {
+            pendingConnections.remove(key, connectionFuture);
+            connectionFuture.complete(existingChannel);
+            return connectionFuture;
+        }
 
         try {
             Bootstrap bootstrap = new Bootstrap();
@@ -89,10 +94,11 @@ public class MuConnectionManager {
 
             ChannelFuture future = bootstrap.connect(targetAddress.getHost(), targetAddress.getPort());
             future.addListener(f -> {
-                pendingConnections.remove(key);
                 if (f.isSuccess()) {
                     Channel channel = future.channel();
+                    // Must be visible before the pending connection is removed, otherwise another caller connects again
                     serverConnections.put(key, channel);
+                    pendingConnections.remove(key, connectionFuture);
                     
                     // Remove connection when it becomes inactive
                     channel.closeFuture().addListener(closeFuture -> {
@@ -103,12 +109,13 @@ public class MuConnectionManager {
                     connectionFuture.complete(channel);
                     log.info("[MuConnectionManager] Connected to server: {}", key);
                 } else {
+                    pendingConnections.remove(key, connectionFuture);
                     connectionFuture.completeExceptionally(f.cause());
                     log.error("[MuConnectionManager] Failed to connect to server: {}", key, f.cause());
                 }
             });
         } catch (Exception e) {
-            pendingConnections.remove(key);
+            pendingConnections.remove(key, connectionFuture);
             connectionFuture.completeExceptionally(e);
             log.error("[MuConnectionManager] Error creating connection to server: {}", key, e);
         }
