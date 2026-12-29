@@ -94,7 +94,10 @@ public abstract class AbstractScriptProcessor extends CommonBasicProcessor {
             errorSubmit.get();
 
         } catch (InterruptedException ie) {
-            omsLogger.info("[SYSTEM] ScriptProcessor has been interrupted");
+            // 任务被停止或超时：没有执行完，不能算成功，脚本进程也不能留下继续执行（无法同时结束脚本启动的子进程）
+            success = false;
+            process.destroy();
+            omsLogger.warn("[SYSTEM] ScriptProcessor has been interrupted, the script process is terminated");
         } finally {
             result = String.format("[INPUT]: %s;[ERROR]: %s", inputBuilder, errorBuilder);
         }
