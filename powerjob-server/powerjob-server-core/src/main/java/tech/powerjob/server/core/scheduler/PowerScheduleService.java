@@ -73,6 +73,11 @@ public class PowerScheduleService {
 
     public static final long SCHEDULE_RATE = 15000;
 
+    /**
+     * 每日固定间隔任务每轮最多调度的次数，满足间隔 1 秒的任务
+     */
+    private static final int MAX_TRIGGERS_PER_ROUND = (int) (2 * SCHEDULE_RATE / 1000);
+
 
     public void scheduleNormalJob(TimeExpressionType timeExpressionType) {
         long start = System.currentTimeMillis();
@@ -169,7 +174,7 @@ public class PowerScheduleService {
 
                 log.info("[NormalScheduler] These {} jobs will be scheduled: {}.", timeExpressionType.name(), jobInfos);
 
-                scheduleEach(jobInfos, jobInfo -> "Job-" + jobInfo.getId(), jobInfo -> scheduleJob(timeExpressionType, jobInfo));
+                scheduleEach(jobInfos, jobInfo -> "Job-" + jobInfo.getId(), jobInfo -> scheduleJob(timeExpressionType, jobInfo, timeThreshold));
 
             } catch (Exception e) {
                 log.error("[NormalScheduler] schedule {} job failed.", timeExpressionType.name(), e);
@@ -257,10 +262,25 @@ public class PowerScheduleService {
         }
     }
 
-    private void scheduleJob(TimeExpressionType timeExpressionType, JobInfoDO jobInfo) {
+    private void scheduleJob(TimeExpressionType timeExpressionType, JobInfoDO jobInfo, long timeThreshold) {
+        Long nextTriggerTime = scheduleTrigger(timeExpressionType, jobInfo, jobInfo.getNextTriggerTime());
+        if (timeExpressionType != TimeExpressionType.DAILY_TIME_INTERVAL) {
+            return;
+        }
+        // 间隔可能小于 SCHEDULE_RATE，每轮只调度一次会跟不上，因此把下一轮之前到期的一起调度
+        for (int i = 1; i < MAX_TRIGGERS_PER_ROUND && nextTriggerTime != null && nextTriggerTime <= timeThreshold; i++) {
+            nextTriggerTime = scheduleTrigger(timeExpressionType, jobInfo, nextTriggerTime);
+        }
+    }
+
+    /**
+     * 调度一次触发
+     *
+     * @return 下次触发时间，不再触发或者没有调度成功则返回 null
+     */
+    private Long scheduleTrigger(TimeExpressionType timeExpressionType, JobInfoDO jobInfo, Long triggerTime) {
 
         Long jobId = jobInfo.getId();
-        Long triggerTime = jobInfo.getNextTriggerTime();
 
         // 1. 计算下一次调度时间（忽略5S内的重复执行，即CRON模式下最小的连续执行间隔为 SCHEDULE_RATE ms）
         LifeCycle lifeCycle = LifeCycle.parse(jobInfo.getLifecycle());
@@ -272,7 +292,7 @@ public class PowerScheduleService {
                 () -> instanceService.create(jobId, jobInfo.getAppId(), jobInfo.getJobParams(), null, null, triggerTime, null, null).getInstanceId());
         if (instanceId == null) {
             log.info("[Job-{}] this trigger({}) has been scheduled by another server or the job has been changed, ignore.", jobId, triggerTime);
-            return;
+            return null;
         }
         if (nextTriggerTime == null) {
             log.warn("[Job-{}] this job won't be scheduled anymore, system will set the status to DISABLE!", jobId);
@@ -285,6 +305,7 @@ public class PowerScheduleService {
             delay = 0;
         }
         InstanceTimeWheelService.schedule(instanceId, delay, () -> dispatchService.dispatch(jobInfo, instanceId, Optional.empty(), Optional.empty()));
+        return nextTriggerTime;
     }
 
     private void scheduleWorkflow(WorkflowInfoDO wfInfo) {

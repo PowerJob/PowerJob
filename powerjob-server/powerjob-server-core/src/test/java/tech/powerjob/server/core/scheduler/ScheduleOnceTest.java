@@ -355,13 +355,53 @@ class ScheduleOnceTest {
         assertEquals(Arrays.asList(triggerTime, triggerTime), scheduled(Kind.JOB));
     }
 
+    /**
+     * A round is executed every 15 seconds, so shorter intervals need more than one trigger per round. GitHub#572
+     */
+    @Test
+    void aShortDailyIntervalIsNotLimitedByTheIntervalOfTheScheduler() {
+        triggerTime = System.currentTimeMillis() + 5000;
+        saveDailyInterval(10, "SECONDS");
+
+        server.scheduler.scheduleNormalJob(TimeExpressionType.DAILY_TIME_INTERVAL);
+
+        // Everything which is due within the next 30 seconds.
+        assertEquals(Arrays.asList(triggerTime, triggerTime + 10000, triggerTime + 20000), scheduled(Kind.JOB));
+        assertEquals(triggerTime + 30000, nextTriggerTimeOf(Kind.JOB));
+    }
+
+    @Test
+    void theTriggersOfOneRoundAreLimited() {
+        triggerTime = System.currentTimeMillis() + 5000;
+        saveDailyInterval(1, "MILLISECONDS");
+
+        server.scheduler.scheduleNormalJob(TimeExpressionType.DAILY_TIME_INTERVAL);
+
+        assertEquals(30, scheduled(Kind.JOB).size());
+        assertEquals(triggerTime + 30, nextTriggerTimeOf(Kind.JOB));
+    }
+
+    @Test
+    void theRestOfARoundIsNotScheduledIfTheJobIsChanged() {
+        triggerTime = System.currentTimeMillis() + 5000;
+        saveDailyInterval(5, "SECONDS");
+
+        // The first write moves the trigger time, the second one saves the instance.
+        AtomicLong writes = new AtomicLong();
+        server.beforeWrite = () -> {
+            if (writes.incrementAndGet() == 3) {
+                CompletableFuture.runAsync(() -> disableAndDescribe(Kind.JOB, "changed by the user")).join();
+            }
+        };
+        server.scheduler.scheduleNormalJob(TimeExpressionType.DAILY_TIME_INTERVAL);
+
+        assertEquals(Collections.singletonList(triggerTime), scheduled(Kind.JOB));
+        assertEquals(SwitchableStatus.DISABLE.getV(), statusOf(Kind.JOB));
+    }
+
     @Test
     void theSameAppliesToDailyIntervals() {
-        save(Kind.JOB, null);
-        JobInfoDO job = jobs.findAll().get(0);
-        job.setTimeExpressionType(TimeExpressionType.DAILY_TIME_INTERVAL.getV());
-        job.setTimeExpression("{\"interval\":1,\"intervalUnit\":\"HOURS\",\"startTimeOfDay\":\"00:00:00\",\"endTimeOfDay\":\"23:59:59\"}");
-        jobs.saveAndFlush(job);
+        saveDailyInterval(1, "HOURS");
 
         server.readOnly = JobInfoRepository.class;
         server.scheduler.scheduleNormalJob(TimeExpressionType.DAILY_TIME_INTERVAL);
@@ -463,6 +503,14 @@ class ScheduleOnceTest {
         workflow.setLifecycle(lifeCycle);
         workflow.setPeDAG(JSON.toJSONString(new PEWorkflowDAG(Collections.singletonList(new PEWorkflowDAG.Node(node.getId())), Collections.emptyList())));
         workflows.saveAndFlush(workflow);
+    }
+
+    private void saveDailyInterval(int interval, String unit) {
+        save(Kind.JOB, null);
+        JobInfoDO job = jobs.findAll().get(0);
+        job.setTimeExpressionType(TimeExpressionType.DAILY_TIME_INTERVAL.getV());
+        job.setTimeExpression("{\"interval\":" + interval + ",\"intervalUnit\":\"" + unit + "\",\"startTimeOfDay\":\"00:00:00\",\"endTimeOfDay\":\"23:59:59\"}");
+        jobs.saveAndFlush(job);
     }
 
     private void breakExpression(Kind kind) {
