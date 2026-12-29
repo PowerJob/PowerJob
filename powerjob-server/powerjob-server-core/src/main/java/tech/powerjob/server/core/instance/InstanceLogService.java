@@ -17,6 +17,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.CollectionUtils;
 import tech.powerjob.common.OmsConstant;
+import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.enums.LogLevel;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.model.InstanceLogContent;
@@ -30,12 +31,14 @@ import tech.powerjob.server.persistence.StringPage;
 import tech.powerjob.server.persistence.local.LocalInstanceLogDO;
 import tech.powerjob.server.persistence.local.LocalInstanceLogRepository;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
+import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
 import tech.powerjob.server.persistence.storage.Constants;
 import tech.powerjob.server.remote.server.redirector.DesignateServer;
 
 import javax.annotation.Resource;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,10 +75,13 @@ public class InstanceLogService {
     @Resource
     private LocalInstanceLogRepository localInstanceLogRepository;
 
+    @Resource
+    private InstanceInfoRepository instanceInfoRepository;
+
     /**
-     * 本地维护了在线日志的任务实例ID
+     * 本地维护了在线日志的任务实例
      */
-    private final Map<Long, Long> instanceId2LastReportTime = Maps.newConcurrentMap();
+    private final Map<Long, ReportedInstance> reportedInstances = Maps.newConcurrentMap();
 
     @Resource(name = PJThreadPool.BACKGROUND_POOL)
     private AsyncTaskExecutor powerJobBackgroundPool;
@@ -102,6 +108,10 @@ public class InstanceLogService {
      * 更新中的日志缓存时间
      */
     private static final long LOG_CACHE_TIME = 10000;
+    /**
+     * 秒级任务日志的保留时间，也是实例结束且不再上报日志后，本地日志的保留时间
+     */
+    private static final long LOCAL_LOG_RETENTION_TIME = 10 * 60 * 1000;
 
     private static final String NO_ONLINE_LOG = "SYSTEM: There is no online log for this job instance.";
 
@@ -114,7 +124,7 @@ public class InstanceLogService {
     public void submitLogs(String workerAddress, List<InstanceLogContent> logs) {
 
         List<LocalInstanceLogDO> logList = logs.stream().map(x -> {
-            instanceId2LastReportTime.put(x.getInstanceId(), System.currentTimeMillis());
+            reportedInstances.computeIfAbsent(x.getInstanceId(), ignore -> new ReportedInstance()).lastReportTime = System.currentTimeMillis();
 
             LocalInstanceLogDO y = new LocalInstanceLogDO();
             BeanUtils.copyProperties(x, y);
@@ -207,7 +217,7 @@ public class InstanceLogService {
     private Future<File> prepareLogFile(long instanceId) {
         return powerJobBackgroundPool.submit(() -> {
             // 在线日志还在不断更新，需要使用本地数据库中的数据
-            if (instanceId2LastReportTime.containsKey(instanceId)) {
+            if (reportedInstances.containsKey(instanceId)) {
                 return genTemporaryLogFile(instanceId);
             }
             File stableLogFile = genStableLogFile(instanceId);
@@ -244,9 +254,15 @@ public class InstanceLogService {
         }catch (Exception e) {
             log.warn("[InstanceLog-{}] sync local instanceLogs failed.", instanceId, e);
         }
-        // 删除本地数据库数据
+        deleteLocalLogs(instanceId);
+    }
+
+    /**
+     * 删除本地数据库数据
+     */
+    private void deleteLocalLogs(Long instanceId) {
         try {
-            instanceId2LastReportTime.remove(instanceId);
+            reportedInstances.remove(instanceId);
             CommonUtils.executeWithRetry0(() -> localInstanceLogRepository.deleteByInstanceId(instanceId));
             log.info("[InstanceLog-{}] delete local instanceLog successfully.", instanceId);
         }catch (Exception e) {
@@ -309,7 +325,7 @@ public class InstanceLogService {
                     FileUtils.forceMkdirParent(f);
 
                     // 本地存在数据，从本地持久化（对应 SYNC 的情况）
-                    if (instanceId2LastReportTime.containsKey(instanceId)) {
+                    if (reportedInstances.containsKey(instanceId)) {
                         try (Stream<LocalInstanceLogDO> allLogStream = localInstanceLogRepository.findByInstanceIdOrderByLogTime(instanceId)) {
                             stream2File(allLogStream, f);
                         }
@@ -386,16 +402,68 @@ public class InstanceLogService {
     }
 
 
-    @Async(PJThreadPool.TIMING_POOL)
+    /**
+     * 不能异步执行，否则 fixedDelay 不生效，上一轮没有结束就会开始下一轮 GitHub#883
+     */
     @Scheduled(fixedDelay = 120000)
     public void timingCheck() {
+        cleanFinishedInstances();
+        cleanFrequentInstances();
+    }
 
-        // 定时删除秒级任务的日志
-        List<Long> frequentInstanceIds = Lists.newLinkedList();
-        instanceId2LastReportTime.keySet().forEach(instanceId -> {
+    /**
+     * 清理已经结束、但没有被 {@link #sync} 移除的实例。比如归档之后又上报了日志、归档任务被线程池丢弃、归档由其他 server 完成
+     */
+    private void cleanFinishedInstances() {
+        long time = System.currentTimeMillis() - LOCAL_LOG_RETENTION_TIME;
+        List<Long> silentInstanceIds = reportedInstances.entrySet().stream()
+                .filter(x -> x.getValue().lastReportTime < time)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+
+        Lists.partition(silentInstanceIds, 100).forEach(p -> {
             try {
-                JobInfoDO jobInfo = instanceMetadataService.fetchJobInfoByInstanceId(instanceId);
-                if (TimeExpressionType.FREQUENT_TYPES.contains(jobInfo.getTimeExpressionType())) {
+                instanceInfoRepository.findByInstanceIdInAndStatusInAndGmtModifiedBefore(p, InstanceStatus.FINISHED_STATUS, new Date(time))
+                        .forEach(x -> cleanFinishedInstance(x.getInstanceId(), time));
+            } catch (Exception e) {
+                log.warn("[InstanceLogService] query finished instances from: {} failed.", p, e);
+            }
+        });
+    }
+
+    private void cleanFinishedInstance(Long instanceId, long time) {
+        ReportedInstance reportedInstance = reportedInstances.get(instanceId);
+        // 查询期间可能已经被重试，又开始上报日志
+        if (reportedInstance == null || reportedInstance.lastReportTime >= time) {
+            return;
+        }
+        FileLocation archive = new FileLocation().setBucket(Constants.LOG_BUCKET).setName(genMongoFileName(instanceId));
+        try {
+            if (dFsService.fetchFileMeta(archive).isPresent()) {
+                // 本地只有归档之后的日志，或者只有一部分日志，不能覆盖已有的归档
+                deleteLocalLogs(instanceId);
+            } else {
+                // 类内调用不经过代理，在当前线程归档，下一轮会等它结束
+                sync(instanceId);
+            }
+        } catch (Exception e) {
+            log.warn("[InstanceLog-{}] clean finished instance failed.", instanceId, e);
+        }
+    }
+
+    /**
+     * 定时删除秒级任务的日志
+     */
+    private void cleanFrequentInstances() {
+        List<Long> frequentInstanceIds = Lists.newLinkedList();
+        reportedInstances.forEach((instanceId, reportedInstance) -> {
+            try {
+                // 实例的类型不会改变，只查询一次
+                if (reportedInstance.frequent == null) {
+                    JobInfoDO jobInfo = instanceMetadataService.fetchJobInfoByInstanceId(instanceId);
+                    reportedInstance.frequent = TimeExpressionType.FREQUENT_TYPES.contains(jobInfo.getTimeExpressionType());
+                }
+                if (reportedInstance.frequent) {
                     frequentInstanceIds.add(instanceId);
                 }
             }catch (Exception ignore) {
@@ -404,7 +472,7 @@ public class InstanceLogService {
 
         if (!CollectionUtils.isEmpty(frequentInstanceIds)) {
             // 只保留最近10分钟的日志
-            long time = System.currentTimeMillis() - 10 * 60 * 1000;
+            long time = System.currentTimeMillis() - LOCAL_LOG_RETENTION_TIME;
             Lists.partition(frequentInstanceIds, 100).forEach(p -> {
                 try {
                     localInstanceLogRepository.deleteByInstanceIdInAndLogTimeLessThan(p, time);
@@ -413,8 +481,6 @@ public class InstanceLogService {
                 }
             });
         }
-
-        // 删除长时间未 REPORT 的日志（必要性考证中......）
     }
 
 
@@ -465,6 +531,20 @@ public class InstanceLogService {
             log.error("[InstanceLogService] delete old logs for instance[{}] failed.", instanceId, t);
         }
 
+    }
+
+    /**
+     * 上报过在线日志的任务实例
+     */
+    private static class ReportedInstance {
+        /**
+         * 最后一次上报日志的时间
+         */
+        private volatile long lastReportTime;
+        /**
+         * 是否为秒级任务，null 代表还没有查询
+         */
+        private volatile Boolean frequent;
     }
 
 }
