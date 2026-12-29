@@ -1,12 +1,14 @@
 package tech.powerjob.server.common.utils;
 
 import tech.powerjob.common.utils.CommonUtils;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.springframework.util.DigestUtils;
 
 import javax.servlet.http.HttpServletResponse;
 import java.io.*;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 文件工具类，统一文件存放地址
@@ -63,13 +65,13 @@ public class OmsFileUtils {
     }
 
     /**
-     * 将文本写入文件
+     * 将文本写入文件，固定使用 UTF-8，不受系统默认编码影响
      * @param content 文本内容
      * @param file 文件
      */
     public static void string2File(String content, File file) {
-        try(FileWriter fw = new FileWriter(file)) {
-            fw.write(content);
+        try {
+            FileUtils.writeStringToFile(file, content, StandardCharsets.UTF_8);
         }catch (IOException ie) {
             ExceptionUtils.rethrow(ie);
         }
