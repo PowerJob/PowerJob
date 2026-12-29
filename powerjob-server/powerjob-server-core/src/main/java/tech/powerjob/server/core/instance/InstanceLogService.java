@@ -159,7 +159,7 @@ public class InstanceLogService {
             String lineStr;
             long left = index * MAX_LINE_COUNT;
             long right = left + MAX_LINE_COUNT;
-            try (LineNumberReader lr = new LineNumberReader(new FileReader(logFile))) {
+            try (LineNumberReader lr = new LineNumberReader(new InputStreamReader(new FileInputStream(logFile), StandardCharsets.UTF_8))) {
                 while ((lineStr = lr.readLine()) != null) {
 
                     // 指定范围内，读出
@@ -374,7 +374,7 @@ public class InstanceLogService {
      * @param logFile 目标日志文件
      */
     private void stream2File(Stream<LocalInstanceLogDO> stream, File logFile) {
-        try (FileWriter fw = new FileWriter(logFile); BufferedWriter bfw = new BufferedWriter(fw)) {
+        try (BufferedWriter bfw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(logFile), StandardCharsets.UTF_8))) {
             stream.forEach(instanceLog -> {
                 try {
                     bfw.write(convertLog(instanceLog) + System.lineSeparator());

@@ -87,7 +87,13 @@ class InstanceLogAvailabilityTest {
         node("owner", "clean-retried");
     }
 
-    private void node(String name, String scenario) throws Exception {
+    /** The default charset depends on the environment, for example it is ASCII without LANG. GitHub#913 */
+    @Test void logsDoNotDependOnTheDefaultCharset() throws Exception {
+        node("owner", "page", "-Dfile.encoding=US-ASCII");
+        node("reader", "read-archive", "-Dfile.encoding=GBK");
+    }
+
+    private void node(String name, String scenario, String... options) throws Exception {
         Path home = temporary.resolve(name);
         Path dfs = temporary.resolve("shared-dfs");
         Files.createDirectories(home); Files.createDirectories(dfs);
@@ -95,8 +101,10 @@ class InstanceLogAvailabilityTest {
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         // OmsFileUtils fixes user.home in a static field: separate JVMs model separate Server caches
         // without changing the test runner's home or touching a real PowerJob workspace.
-        Process process = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Duser.home=" + home, "-cp", classpath, Node.class.getName(), scenario, dfs.toString())
+        List<String> command = new ArrayList<>(Arrays.asList(Paths.get(System.getProperty("java.home"), "bin", "java").toString(), "-Duser.home=" + home));
+        command.addAll(Arrays.asList(options));
+        command.addAll(Arrays.asList("-cp", classpath, Node.class.getName(), scenario, dfs.toString()));
+        Process process = new ProcessBuilder(command)
                 .redirectErrorStream(true).redirectOutput(output.toFile()).start();
         if (!process.waitFor(60, TimeUnit.SECONDS)) {
             process.destroyForcibly();
@@ -153,6 +161,12 @@ class InstanceLogAvailabilityTest {
                     archive(true);
                     return;
                 case "archive":
+                    archive();
+                    return;
+                case "page":
+                    submitLogs();
+                    assertRealLogs(service.fetchInstanceLog(1L, INSTANCE, 0L).getData());
+                    rows.clear();
                     archive();
                     return;
                 case "early-sync":
