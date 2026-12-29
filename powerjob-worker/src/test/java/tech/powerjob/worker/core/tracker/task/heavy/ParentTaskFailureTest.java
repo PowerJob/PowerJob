@@ -799,10 +799,21 @@ class ParentTaskFailureTest {
      * @return IDs of the tasks which have been dispatched
      */
     private List<String> dispatchWaitingTasks() {
+        awaitNextMillisecond();
         sendHeartbeat();
         dispatched.clear();
         tracker.join().new Dispatcher().run();
         return dispatched.stream().sorted().collect(Collectors.toList());
+    }
+
+    /**
+     * Sub tasks which were created in the same millisecond in which a round starts are only discarded in the next round.
+     */
+    private static void awaitNextMillisecond() {
+        long now = System.currentTimeMillis();
+        while (System.currentTimeMillis() == now) {
+            Thread.yield();
+        }
     }
 
     private void assertResult(InstanceStatus status, String result) throws Exception {
