@@ -108,12 +108,12 @@ class HeavyTaskTrackerErrorTest {
 
         start(TimeExpressionType.FIXED_DELAY, "1000");
 
-        // The first check throws the error, the second one reports.
+        // The error is thrown when the first launch ends, and the status is reported after 5 seconds.
         TaskTrackerReportInstanceStatusReq report = reports.poll(15, TimeUnit.SECONDS);
         assertEquals(0, thrown.getCount());
         assertNotNull(report);
-        assertEquals(2, report.getTotalTaskNum());
-        assertEquals(2, report.getSucceedTaskNum());
+        assertTrue(report.getTotalTaskNum() > 1, "launched " + report.getTotalTaskNum() + " times");
+        assertTrue(report.getSucceedTaskNum() > 1);
     }
 
     private void start(TimeExpressionType timeExpressionType, String timeExpression) {

@@ -26,7 +26,9 @@ import tech.powerjob.worker.core.processor.ProcessResult;
 import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.TaskDO;
 
+import javax.annotation.Nullable;
 import java.util.*;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * 处理秒级任务（FIX_RATE/FIX_DELAY）的TaskTracker
  * FIX_RATE 直接由 ScheduledExecutorService 实现，精度高，推荐使用
- * FIX_DELAY 会有几秒的延迟，精度不是很理想
+ * FIX_DELAY 在上一次执行结束后开始计时，单机任务结束后立即得知，其他执行类型要等状态检查，会有几秒的延迟
  *
  * @author tjq
  * @since 2020/4/8
@@ -158,6 +160,102 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
         return detail;
     }
 
+    @Override
+    public void updateTaskStatus(Long subInstanceId, String taskId, int newStatus, long reportTime, @Nullable String result) {
+        super.updateTaskStatus(subInstanceId, taskId, newStatus, reportTime, result);
+
+        // 单机任务执行完，子实例也就结束了，不等 Checker，否则间隔小于检查周期的任务达不到配置的频率
+        if (executeType != ExecuteType.STANDALONE || !TaskStatus.FINISHED_STATUS.contains(newStatus) || finished.get()) {
+            return;
+        }
+        try {
+            scheduledPool.execute(() -> checkFinishedSubInstance(subInstanceId));
+        } catch (RejectedExecutionException ignore) {
+            // 已经被销毁
+        }
+    }
+
+    private void checkFinishedSubInstance(Long subInstanceId) {
+        try {
+            SubInstanceTimeHolder timeHolder = subInstanceId2TimeHolder.get(subInstanceId);
+            if (timeHolder != null && !finished.get()) {
+                checkSubInstance(subInstanceId, timeHolder);
+            }
+        } catch (Throwable e) {
+            log.warn("[FQTaskTracker-{}] check subInstance({}) failed, the checker will check it again.", instanceId, subInstanceId, e);
+        }
+    }
+
+    /**
+     * 检查一个子实例，结束则清理并记录结果。Checker 和单机任务的上报可能同时检查，加锁保证只结束一次
+     */
+    private void checkSubInstance(Long subInstanceId, SubInstanceTimeHolder timeHolder) {
+        synchronized (timeHolder) {
+            if (!subInstanceId2TimeHolder.containsKey(subInstanceId)) {
+                return;
+            }
+
+            long executeTimeout = System.currentTimeMillis() - timeHolder.startTime;
+
+            // 超时（包含总运行时间超时和心跳包超时），直接判定为失败
+
+            if (executeTimeout > instanceInfo.getInstanceTimeoutMS()) {
+                processFinishedSubInstance(subInstanceId, false, "RUNNING_TIMEOUT");
+                return;
+            }
+
+            // 查看执行情况
+            InstanceStatisticsHolder holder = getInstanceStatisticsHolder(subInstanceId);
+
+            long finishedNum = holder.succeedNum + holder.failedNum;
+            long unfinishedNum = holder.waitingDispatchNum + holder.workerUnreceivedNum + holder.receivedNum + holder.runningNum;
+
+            if (unfinishedNum == 0) {
+
+                // 数据库中没有该 subInstanceId 的记录，说明任务发射器写入DB失败，直接视为执行失败，删除数据
+                if (finishedNum == 0) {
+                    processFinishedSubInstance(subInstanceId, false, "LAUNCH_FAILED");
+                    return;
+                }
+
+                switch (executeType) {
+                    // STANDALONE 代表任务确实已经执行完毕了
+                    case STANDALONE:
+                        // 查询数据库获取结果（STANDALONE每个SubInstance只会有一条Task记录）
+                        TaskResult resultTask = taskPersistenceService.getAllTaskResult(instanceId, subInstanceId).get(0);
+                        processFinishedSubInstance(subInstanceId, resultTask.isSuccess(), resultTask.getResult());
+                        return;
+                        // MAP 不关心结果，最简单
+                    case MAP:
+                        String result = String.format("total:%d,succeed:%d,failed:%d", holder.getTotalTaskNum(), holder.succeedNum, holder.failedNum);
+                        processFinishedSubInstance(subInstanceId, holder.failedNum == 0, result);
+                        return;
+                        // MapReduce 和 BroadCast 需要根据是否有 LAST_TASK 来判断结束与否
+                    default:
+                        Optional<TaskDO> lastTaskOptional = taskPersistenceService.getLastTask(instanceId, subInstanceId);
+                        if (lastTaskOptional.isPresent()) {
+
+                            TaskStatus lastTaskStatus = TaskStatus.of(lastTaskOptional.get().getStatus());
+                            if (lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS || lastTaskStatus == TaskStatus.WORKER_PROCESS_FAILED) {
+                                // 查询不到时先不结束，下次检查时再判断
+                                getFinalResult(lastTaskOptional.get()).ifPresent(finalResult -> processFinishedSubInstance(subInstanceId, finalResult.isSuccess(), finalResult.getMsg()));
+                            }
+                        } else {
+
+                            // 创建最终任务并提交执行
+                            TaskDO newLastTask = new TaskDO();
+                            newLastTask.setTaskName(TaskConstant.LAST_TASK_NAME);
+                            newLastTask.setTaskId(LAST_TASK_ID_PREFIX + subInstanceId);
+                            newLastTask.setSubInstanceId(subInstanceId);
+                            newLastTask.setAddress(workerRuntime.getWorkerAddress());
+                            submitTask(Lists.newArrayList(newLastTask));
+                        }
+                }
+            }
+            // 舍去一切重试机制，反正超时就失败
+        }
+    }
+
     /**
      * 任务发射器（@Reference 饥荒->雪球发射器）
      */
@@ -269,76 +367,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
                 }
             }
 
-            ExecuteType executeType = ExecuteType.valueOf(instanceInfo.getExecuteType());
-            long instanceTimeoutMS = instanceInfo.getInstanceTimeoutMS();
-            long nowTS = System.currentTimeMillis();
-
-            Iterator<Map.Entry<Long, SubInstanceTimeHolder>> iterator = subInstanceId2TimeHolder.entrySet().iterator();
-            while (iterator.hasNext()) {
-
-                Map.Entry<Long, SubInstanceTimeHolder> entry = iterator.next();
-                Long subInstanceId = entry.getKey();
-                SubInstanceTimeHolder timeHolder = entry.getValue();
-
-                long executeTimeout = nowTS - timeHolder.startTime;
-
-                // 超时（包含总运行时间超时和心跳包超时），直接判定为失败
-
-                if (executeTimeout > instanceTimeoutMS) {
-                    onFinished(subInstanceId, false, "RUNNING_TIMEOUT", iterator);
-                    continue;
-                }
-
-                // 查看执行情况
-                InstanceStatisticsHolder holder = getInstanceStatisticsHolder(subInstanceId);
-
-                long finishedNum = holder.succeedNum + holder.failedNum;
-                long unfinishedNum = holder.waitingDispatchNum + holder.workerUnreceivedNum + holder.receivedNum + holder.runningNum;
-
-                if (unfinishedNum == 0) {
-
-                    // 数据库中没有该 subInstanceId 的记录，说明任务发射器写入DB失败，直接视为执行失败，删除数据
-                    if (finishedNum == 0) {
-                        onFinished(subInstanceId, false, "LAUNCH_FAILED", iterator);
-                        continue;
-                    }
-
-                    switch (executeType) {
-                        // STANDALONE 代表任务确实已经执行完毕了
-                        case STANDALONE:
-                            // 查询数据库获取结果（STANDALONE每个SubInstance只会有一条Task记录）
-                            TaskResult resultTask = taskPersistenceService.getAllTaskResult(instanceId, subInstanceId).get(0);
-                            onFinished(subInstanceId, resultTask.isSuccess(), resultTask.getResult(), iterator);
-                            continue;
-                            // MAP 不关心结果，最简单
-                        case MAP:
-                            String result = String.format("total:%d,succeed:%d,failed:%d", holder.getTotalTaskNum(), holder.succeedNum, holder.failedNum);
-                            onFinished(subInstanceId, holder.failedNum == 0, result, iterator);
-                            continue;
-                            // MapReduce 和 BroadCast 需要根据是否有 LAST_TASK 来判断结束与否
-                        default:
-                            Optional<TaskDO> lastTaskOptional = taskPersistenceService.getLastTask(instanceId, subInstanceId);
-                            if (lastTaskOptional.isPresent()) {
-
-                                TaskStatus lastTaskStatus = TaskStatus.of(lastTaskOptional.get().getStatus());
-                                if (lastTaskStatus == TaskStatus.WORKER_PROCESS_SUCCESS || lastTaskStatus == TaskStatus.WORKER_PROCESS_FAILED) {
-                                    // 查询不到时先不结束，下次检查时再判断
-                                    getFinalResult(lastTaskOptional.get()).ifPresent(finalResult -> onFinished(subInstanceId, finalResult.isSuccess(), finalResult.getMsg(), iterator));
-                                }
-                            } else {
-
-                                // 创建最终任务并提交执行
-                                TaskDO newLastTask = new TaskDO();
-                                newLastTask.setTaskName(TaskConstant.LAST_TASK_NAME);
-                                newLastTask.setTaskId(LAST_TASK_ID_PREFIX + subInstanceId);
-                                newLastTask.setSubInstanceId(subInstanceId);
-                                newLastTask.setAddress(workerRuntime.getWorkerAddress());
-                                submitTask(Lists.newArrayList(newLastTask));
-                            }
-                    }
-                }
-                // 舍去一切重试机制，反正超时就失败
-            }
+            subInstanceId2TimeHolder.forEach(FrequentTaskTracker.this::checkSubInstance);
             log.debug("[FQTaskTracker-{}] check status using {}.", instanceId, stopwatch);
         }
 
@@ -372,18 +401,16 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
             // 非可靠通知，Server挂掉后任务的kill工作交由其他线程去做
             TransportUtils.ttReportInstanceStatus(req, currentServerAddress, workerRuntime.getTransporter());
         }
-
-        /**
-         * 处理任务完成的情况，删除内存 & 数据库数据
-         */
-        private void onFinished(Long subInstanceId, boolean success, String result, Iterator<?> iterator) {
-            iterator.remove();
-            processFinishedSubInstance(subInstanceId, success, result);
-        }
     }
 
+    /**
+     * 处理任务完成的情况，删除内存 & 数据库数据
+     */
     private void processFinishedSubInstance(long subInstanceId, boolean success, String result) {
         try {
+            // 从运行中任务列表移除，必须放在最前面，后面出错时才不会重复处理
+            subInstanceId2TimeHolder.remove(subInstanceId);
+
             long currentTime = System.currentTimeMillis();
             if (success) {
                 succeedTimes.incrementAndGet();
@@ -391,9 +418,6 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
                 failedTimes.incrementAndGet();
                 alertManager.update(currentTime, result);
             }
-
-            // 从运行中任务列表移除
-            subInstanceId2TimeHolder.remove(subInstanceId);
 
             // 更新缓存数据
             SubInstanceInfo subInstanceInfo = recentSubInstanceInfo.get(subInstanceId);
@@ -408,7 +432,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
         } finally {
             // FIX_DELAY 则调度下次任务，前面出错也不能中断，否则任务不再执行，而状态仍会正常上报，server 无法发现
             if (timeExpressionType == TimeExpressionType.FIXED_DELAY) {
-                scheduledPool.schedule(launcher, timeParams, TimeUnit.MILLISECONDS);
+                scheduledPool.schedule(launcher, Math.max(timeParams, MIN_INTERVAL), TimeUnit.MILLISECONDS);
             }
         }
     }
