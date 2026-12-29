@@ -14,6 +14,7 @@ import org.apache.commons.lang3.time.DateFormatUtils;
 import org.apache.maven.shared.invoker.DefaultInvocationRequest;
 import org.apache.maven.shared.invoker.DefaultInvoker;
 import org.apache.maven.shared.invoker.InvocationRequest;
+import org.apache.maven.shared.invoker.InvocationResult;
 import org.apache.maven.shared.invoker.Invoker;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
@@ -403,17 +404,23 @@ public class ContainerService {
                 ivkReq.setGoals(Lists.newArrayList("clean", "package", "-DskipTests", "-U", "-e", "-B"));
                 ivkReq.setBaseDirectory(workerDir);
                 ivkReq.setOutputHandler(remote::sendText);
+                // Maven 无法启动时（比如 JAVA_HOME 不正确）只输出到 stderr
+                ivkReq.setErrorHandler(remote::sendText);
                 ivkReq.setBatchMode(true);
 
-                mvnInvoker.execute(ivkReq);
+                InvocationResult buildResult = mvnInvoker.execute(ivkReq);
+                if (buildResult.getExitCode() != 0) {
+                    remote.sendText(String.format("SYSTEM: [ERROR] maven build failed(exitCode=%d), please check the build log above, so deploy failed.", buildResult.getExitCode()));
+                    return null;
+                }
 
                 String targetDirStr = workerDirStr + "/target";
                 File targetDir = new File(targetDirStr);
                 IOFileFilter fileFilter = FileFilterUtils.asFileFilter((dir, name) -> name.endsWith("jar-with-dependencies.jar"));
-                Collection<File> jarFile = FileUtils.listFiles(targetDir, fileFilter, null);
+                Collection<File> jarFile = targetDir.isDirectory() ? FileUtils.listFiles(targetDir, fileFilter, null) : Collections.emptyList();
 
                 if (CollectionUtils.isEmpty(jarFile)) {
-                    remote.sendText("SYSTEM: can't find packaged jar(maybe maven build failed), so deploy failed.");
+                    remote.sendText("SYSTEM: can't find packaged jar(*jar-with-dependencies.jar) in the target directory of the repo, so deploy failed.");
                     return null;
                 }
 
@@ -462,6 +469,10 @@ public class ContainerService {
         // 从 MongoDB 下载
         remote.sendText(String.format("SYSTEM: try to find the jarFile(%s) in GridFS", jarFileName));
         downloadJarFromGridFS(jarFileName, localFile);
+        if (!localFile.exists()) {
+            remote.sendText("SYSTEM: [ERROR] can't find the jar file in GridFS either, so deploy failed.");
+            return null;
+        }
         remote.sendText("SYSTEM: download jar file from GridFS successfully~");
         return localFile;
     }
