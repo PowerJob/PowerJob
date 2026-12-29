@@ -196,7 +196,8 @@ public class HashedWheelTimer implements Timer {
                     try {
                         // 提交执行
                         runTask(timerFuture);
-                    }catch (Exception ignore) {
+                    }catch (Throwable t) {
+                        logError(t);
                     } finally {
                         timerFuture.status = HashedWheelTimerFuture.FINISHED;
                     }
@@ -219,9 +220,22 @@ public class HashedWheelTimer implements Timer {
     }
 
     /**
+     * 内存不足时写日志也会失败，不能影响指针线程
+     * 日志内容不能作为参数传入：字符串常量首次使用时需要分配内存，也必须在 try 里面
+     */
+    private static void logError(Throwable t) {
+        try {
+            log.error("[HashedWheelTimer] indicator thread caught an error, keep running.", t);
+        }catch (Throwable ignore) {
+        }
+    }
+
+    /**
      * 模拟指针转动
      */
     private class Indicator implements Runnable {
+
+        private static final long RETRY_INTERVAL_MS = 1000;
 
         private long tick = 0;
 
@@ -233,18 +247,24 @@ public class HashedWheelTimer implements Timer {
 
             while (!stop.get()) {
 
-                // 1. 将任务从队列推入时间轮
-                pushTaskToBucket();
-                // 2. 处理取消的任务
-                processCanceledTasks();
-                // 3. 等待指针跳向下一刻
-                tickTack();
-                // 4. 执行定时任务
-                int currentIndex = (int) (tick & mask);
-                HashedWheelBucket bucket = wheel[currentIndex];
-                bucket.expireTimerTasks(tick);
+                try {
+                    // 1. 将任务从队列推入时间轮
+                    pushTaskToBucket();
+                    // 2. 处理取消的任务
+                    processCanceledTasks();
+                    // 3. 等待指针跳向下一刻
+                    tickTack();
+                    // 4. 执行定时任务
+                    int currentIndex = (int) (tick & mask);
+                    HashedWheelBucket bucket = wheel[currentIndex];
+                    bucket.expireTimerTasks(tick);
 
-                tick ++;
+                    tick ++;
+                }catch (Throwable t) {
+                    // 该线程退出后所有任务都不再触发。tick 没有推进，稍后重试同一格，等待是为了避免持续出错时刷日志
+                    CommonUtils.easySleep(RETRY_INTERVAL_MS);
+                    logError(t);
+                }
             }
             latch.countDown();
         }
