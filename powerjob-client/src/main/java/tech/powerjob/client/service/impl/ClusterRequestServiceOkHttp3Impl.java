@@ -122,14 +122,20 @@ public class ClusterRequestServiceOkHttp3Impl extends AppAuthClusterRequestServi
     }
 
     private OkHttpClient.Builder commonOkHttpBuilder() {
+        long readTimeout = Optional.ofNullable(config.getReadTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS);
+        long writeTimeout = Optional.ofNullable(config.getWriteTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS);
+        long connectTimeout = Optional.ofNullable(config.getConnectionTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS);
+        // 0 代表不限制
+        boolean unlimited = readTimeout == 0 || writeTimeout == 0 || connectTimeout == 0;
         return new OkHttpClient.Builder()
                 // 设置读取超时时间
-                .readTimeout(Optional.ofNullable(config.getReadTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS), TimeUnit.SECONDS)
+                .readTimeout(readTimeout, TimeUnit.SECONDS)
                 // 设置写的超时时间
-                .writeTimeout(Optional.ofNullable(config.getWriteTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS), TimeUnit.SECONDS)
+                .writeTimeout(writeTimeout, TimeUnit.SECONDS)
                 // 设置连接超时时间
-                .connectTimeout(Optional.ofNullable(config.getConnectionTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS), TimeUnit.SECONDS)
-                .callTimeout(Optional.ofNullable(config.getConnectionTimeout()).orElse(DEFAULT_TIMEOUT_SECONDS), TimeUnit.SECONDS);
+                .connectTimeout(connectTimeout, TimeUnit.SECONDS)
+                // 整个请求的超时时间，不能小于上面任何一个，否则它们不起作用
+                .callTimeout(unlimited ? 0 : readTimeout + writeTimeout + connectTimeout, TimeUnit.SECONDS);
     }
 
     @Override

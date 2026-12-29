@@ -102,12 +102,36 @@ class ClientTransportCompatibilityTest {
             assertEquals(1, endpoint.calls.get());
         }
     }
-    @Test void missingAuthHeaderPreservesLegacyRefreshAndRetry() throws Exception {
+    @Test void missingAuthHeaderDoesNotReplayWriteWhichSucceeded() throws Exception {
         try (Endpoint endpoint = new Endpoint(null); PowerJobClient client = new PowerJobClient(config(false, endpoint.address()))) {
             endpoint.mode = "missing-header";
             assertTrue(client.runJob(1L).isSuccess());
+            assertEquals(1, endpoint.commits.get());
+            assertEquals(2, endpoint.authCalls.get(), "only the two bootstrap calls");
+        }
+    }
+    @Test void missingAuthHeaderPreservesRefreshAndRetryOfRejectedRequest() throws Exception {
+        try (Endpoint endpoint = new Endpoint(null); PowerJobClient client = new PowerJobClient(config(false, endpoint.address()))) {
+            endpoint.mode = "reject-once-without-header";
+            assertTrue(client.runJob(1L).isSuccess());
             assertEquals(2, endpoint.calls.get());
-            assertEquals(3, endpoint.authCalls.get(), "two bootstrap calls plus one legacy refresh");
+            assertEquals(1, endpoint.commits.get());
+            assertEquals(3, endpoint.authCalls.get(), "two bootstrap calls plus one refresh");
+        }
+    }
+    @Test void missingAuthHeaderOfUnreadableResponsePreservesRefreshAndRetry() throws Exception {
+        try (Endpoint endpoint = new Endpoint(null); PowerJobClient client = new PowerJobClient(config(false, endpoint.address()))) {
+            endpoint.mode = "html-once-without-header";
+            assertTrue(client.runJob(1L).isSuccess());
+            assertEquals(2, endpoint.calls.get());
+        }
+    }
+    @Test void slowResponseIsLimitedByReadTimeoutInsteadOfConnectionTimeout() throws Exception {
+        try (Endpoint first = new Endpoint(null); Endpoint second = new Endpoint(null);
+             PowerJobClient client = new PowerJobClient(config(false, first.address(), second.address()).setConnectionTimeout(1).setReadTimeout(10))) {
+            first.mode = "slow";
+            assertTrue(client.runJob(1L).isSuccess());
+            assertEquals(1, first.commits.get()); assertEquals(0, second.commits.get());
         }
     }
     @Test void explicitAuthRejectionCanRefreshAndRetry() throws Exception {
@@ -124,6 +148,15 @@ class ClientTransportCompatibilityTest {
             first.mode = "drop";
             assertTrue(client.runJob(1L).isSuccess());
             assertTrue(first.commits.get() >= 1); assertEquals(1, second.commits.get());
+        }
+    }
+    @Test void wholeRequestIsStillLimited() throws Exception {
+        try (Endpoint endpoint = new Endpoint(null);
+             PowerJobClient client = new PowerJobClient(config(false, endpoint.address()).setConnectionTimeout(1).setReadTimeout(1).setWriteTimeout(1))) {
+            endpoint.mode = "trickle";
+            long begin = System.nanoTime();
+            assertThrows(PowerJobException.class, () -> client.runJob(1L));
+            assertTrue(System.nanoTime() - begin < TimeUnit.SECONDS.toNanos(6), "every byte arrives within the read timeout");
         }
     }
     @Test void readRequestCanFailOverAfterLostResponse() throws Exception {
@@ -202,6 +235,8 @@ class ClientTransportCompatibilityTest {
             if (auth) { authCalls.incrementAndGet(); send(exchange, 200, AUTH, "true"); return; }
             int attempt = calls.incrementAndGet();
             if (mode.equals("reject-once") && attempt == 1) { send(exchange, 200, bytes("{\"success\":false}"), "false"); return; }
+            if (mode.equals("reject-once-without-header") && attempt == 1) { send(exchange, 200, bytes("{\"success\":false}"), null); return; }
+            if (mode.equals("html-once-without-header") && attempt == 1) { send(exchange, 200, bytes("<html/>"), null); return; }
             if (mode.equals("503")) { send(exchange, 503, bytes("{}"), "true"); return; }
             commits.incrementAndGet();
             if (mode.equals("redirect")) {
@@ -211,6 +246,14 @@ class ClientTransportCompatibilityTest {
             if (mode.equals("503-after-commit")) {
                 exchange.getResponseHeaders().set("Retry-After", "0");
                 send(exchange, 503, bytes("{}"), "true"); return;
+            }
+            if (mode.equals("slow")) { try { Thread.sleep(1500); } catch (InterruptedException e) { return; } }
+            if (mode.equals("trickle")) {
+                exchange.sendResponseHeaders(200, 100);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    for (int i = 0; i < 100; i++) { out.write(' '); out.flush(); Thread.sleep(200); }
+                } catch (InterruptedException e) { /* the test is over */ }
+                return;
             }
             if (mode.equals("drop")) { exchange.close(); return; }
             byte[] result = exchange.getRequestURI().getPath().endsWith("/fetchInstanceStatus") ? bytes("{\"success\":true,\"data\":4}") : ID;
