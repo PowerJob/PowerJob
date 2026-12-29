@@ -226,7 +226,10 @@ public class LightTaskTracker extends TaskTracker {
                 } else {
                     res = new ProcessResult(false, e.toString());
                 }
-            } catch (Exception e) {
+            } catch (ThreadDeath e) {
+                // 线程被强制终止，结果由终止它的一方设置
+                throw e;
+            } catch (Throwable e) {
                 log.warn("[TaskTracker-{}] process failed !", instanceId, e);
                 res = new ProcessResult(false, e.toString());
             }

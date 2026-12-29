@@ -226,7 +226,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
         public void run() {
             try {
                 innerRun();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.error("[FQTaskTracker-{}] launch task failed.", instanceId, e);
             }
         }
@@ -251,7 +251,7 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
                     return;
                 }
                 reportStatus();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.warn("[FQTaskTracker-{}] check and report status failed.", instanceId, e);
             }
         }
@@ -383,31 +383,33 @@ public class FrequentTaskTracker extends HeavyTaskTracker {
     }
 
     private void processFinishedSubInstance(long subInstanceId, boolean success, String result) {
-        long currentTime = System.currentTimeMillis();
-        if (success) {
-            succeedTimes.incrementAndGet();
-        } else {
-            failedTimes.incrementAndGet();
-            alertManager.update(currentTime, result);
-        }
+        try {
+            long currentTime = System.currentTimeMillis();
+            if (success) {
+                succeedTimes.incrementAndGet();
+            } else {
+                failedTimes.incrementAndGet();
+                alertManager.update(currentTime, result);
+            }
 
-        // 从运行中任务列表移除
-        subInstanceId2TimeHolder.remove(subInstanceId);
+            // 从运行中任务列表移除
+            subInstanceId2TimeHolder.remove(subInstanceId);
 
-        // 更新缓存数据
-        SubInstanceInfo subInstanceInfo = recentSubInstanceInfo.get(subInstanceId);
-        if (subInstanceInfo != null) {
-            subInstanceInfo.status = success ? InstanceStatus.SUCCEED.getV() : InstanceStatus.FAILED.getV();
-            subInstanceInfo.result = result;
-            subInstanceInfo.finishedTime = currentTime;
-        }
-        // 删除数据库相关数据
-        taskPersistenceService.deleteAllSubInstanceTasks(instanceId, subInstanceId);
-        parentTaskHolder.removeAll(subInstanceId);
-
-        // FIX_DELAY 则调度下次任务
-        if (timeExpressionType == TimeExpressionType.FIXED_DELAY) {
-            scheduledPool.schedule(launcher, timeParams, TimeUnit.MILLISECONDS);
+            // 更新缓存数据
+            SubInstanceInfo subInstanceInfo = recentSubInstanceInfo.get(subInstanceId);
+            if (subInstanceInfo != null) {
+                subInstanceInfo.status = success ? InstanceStatus.SUCCEED.getV() : InstanceStatus.FAILED.getV();
+                subInstanceInfo.result = result;
+                subInstanceInfo.finishedTime = currentTime;
+            }
+            // 删除数据库相关数据
+            taskPersistenceService.deleteAllSubInstanceTasks(instanceId, subInstanceId);
+            parentTaskHolder.removeAll(subInstanceId);
+        } finally {
+            // FIX_DELAY 则调度下次任务，前面出错也不能中断，否则任务不再执行，而状态仍会正常上报，server 无法发现
+            if (timeExpressionType == TimeExpressionType.FIXED_DELAY) {
+                scheduledPool.schedule(launcher, timeParams, TimeUnit.MILLISECONDS);
+            }
         }
     }
 

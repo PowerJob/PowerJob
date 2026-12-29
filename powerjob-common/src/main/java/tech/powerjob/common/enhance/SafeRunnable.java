@@ -17,7 +17,7 @@ public abstract class SafeRunnable implements Runnable{
   public void run() {
     try {
       run0();
-    } catch (Exception e) {
+    } catch (Throwable e) {
       log.error("[SafeRunnable] run failed", e);
     }
   }
