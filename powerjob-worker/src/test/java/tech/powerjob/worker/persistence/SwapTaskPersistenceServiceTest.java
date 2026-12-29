@@ -380,7 +380,8 @@ class SwapTaskPersistenceServiceTest {
     @Test
     void deletedSubTasksMakeRoomInTheDatabase() {
         map(0, 250);
-        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis());
+        // Some may have been created in this millisecond.
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis() + 1);
 
         mapAgain(250);
 
