@@ -295,8 +295,8 @@ public class HashedWheelTimer implements Timer {
 
                 // 总共的偏移量
                 long offset = timerTask.targetTime - startTime;
-                // 总共需要走的指针步数
-                timerTask.totalTicks = offset / tickDuration;
+                // 排队期间目标刻度可能已被处理，放入旧槽会多等一圈
+                timerTask.totalTicks = Math.max(tick, offset / tickDuration);
                 // 取余计算 bucket index
                 int index = (int) (timerTask.totalTicks & mask);
                 HashedWheelBucket bucket = wheel[index];
