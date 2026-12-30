@@ -10,6 +10,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import tech.powerjob.common.enums.InstanceStatus;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.response.InstanceInfoDTO;
 import tech.powerjob.server.core.instance.InstanceService;
 import tech.powerjob.server.core.service.AppInfoService;
@@ -34,6 +35,7 @@ class OpenApiLegacyContractTest {
     private JobService jobs;
     private InstanceService instances;
     private CacheService cache;
+    private OpenApiSecurityService security;
     private OpenApiInterceptor interceptor;
     private MockMvc mvc;
 
@@ -42,7 +44,7 @@ class OpenApiLegacyContractTest {
         jobs = mock(JobService.class);
         instances = mock(InstanceService.class);
         cache = mock(CacheService.class);
-        OpenApiSecurityService security = mock(OpenApiSecurityService.class);
+        security = mock(OpenApiSecurityService.class);
         interceptor = new OpenApiInterceptor();
         ReflectionTestUtils.setField(interceptor, "openApiSecurityService", security);
         ReflectionTestUtils.setField(interceptor, "enableOpenApiAuth", true);
@@ -122,5 +124,33 @@ class OpenApiLegacyContractTest {
                 .andExpect(jsonPath("$.success").value(true));
         if (endpoint.equals("fetchInstanceInfo")) verify(instances).getInstanceInfo(404L);
         else verify(instances).getInstanceStatus(404L);
+    }
+
+    @Test
+    void openApiAuthIsEnabledByDefault() {
+        OpenApiInterceptor fresh = new OpenApiInterceptor();
+        org.junit.jupiter.api.Assertions.assertEquals(true,
+                ReflectionTestUtils.getField(fresh, "enableOpenApiAuth"));
+    }
+
+    @Test
+    void mutationRequiresAuthEvenWhenOpenApiAuthDisabled() throws Exception {
+        ReflectionTestUtils.setField(interceptor, "enableOpenApiAuth", false);
+        doThrow(new PowerJobException("missing token")).when(security).authAppByToken(any());
+
+        mvc.perform(post("/openApi/saveJob").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"appId\":202}"))
+                .andExpect(jsonPath("$.success").value(false));
+        verify(jobs, never()).saveJob(any());
+    }
+
+    @Test
+    void mutationWithTokenWorksWhenOpenApiAuthDisabled() throws Exception {
+        ReflectionTestUtils.setField(interceptor, "enableOpenApiAuth", false);
+
+        mvc.perform(authenticated("saveJob").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"appId\":202}"))
+                .andExpect(jsonPath("$.success").value(true));
+        verify(jobs).saveJob(any());
     }
 }
