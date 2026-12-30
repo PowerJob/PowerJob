@@ -137,6 +137,23 @@ class FrequentTaskTrackerIntervalTest {
         assertEquals(0, count("failedTimes"));
     }
 
+    /**
+     * The other types may have more tasks, so they still wait for the status check.
+     */
+    @Test
+    void onlyStandaloneJobEndsAtOnce() throws Exception {
+        answer = false;
+        start(ExecuteType.MAP, TimeExpressionType.FIXED_DELAY, "60000", 0, 0);
+        await(() -> dispatched.size() == 1);
+
+        report(dispatched.get(0), TaskStatus.WORKER_PROCESS_SUCCESS);
+
+        // The first status check is 5 seconds after the start.
+        Thread.sleep(200);
+        assertEquals(1, database.countTasks(INSTANCE_ID, TaskStatus.WORKER_PROCESS_SUCCESS));
+        assertEquals(0, count("succeedTimes"));
+    }
+
     private long count(String field) throws Exception {
         Field counter = FrequentTaskTracker.class.getDeclaredField(field);
         counter.setAccessible(true);
@@ -165,11 +182,15 @@ class FrequentTaskTrackerIntervalTest {
     }
 
     private void start(TimeExpressionType timeExpressionType, String timeExpression, int maxInstanceNum, int taskRetryNum) throws Exception {
+        start(ExecuteType.STANDALONE, timeExpressionType, timeExpression, maxInstanceNum, taskRetryNum);
+    }
+
+    private void start(ExecuteType executeType, TimeExpressionType timeExpressionType, String timeExpression, int maxInstanceNum, int taskRetryNum) throws Exception {
         database = new InterceptedDatabase(StoreStrategy.MEMORY);
         ServerScheduleJobReq req = new ServerScheduleJobReq();
         req.setInstanceId(INSTANCE_ID);
         req.setJobId(1L);
-        req.setExecuteType(ExecuteType.STANDALONE.name());
+        req.setExecuteType(executeType.name());
         req.setTimeExpressionType(timeExpressionType.name());
         req.setTimeExpression(timeExpression);
         req.setMaxInstanceNum(maxInstanceNum);

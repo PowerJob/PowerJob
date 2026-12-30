@@ -1,8 +1,10 @@
-import tech.powerjob.common.utils.SegmentLock;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import tech.powerjob.common.utils.SegmentLock;
 
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.*;
+
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * 分段锁测试
@@ -12,49 +14,45 @@ import java.util.concurrent.Executors;
  */
 public class SegmentLockTest {
 
+    private final SegmentLock lock = new SegmentLock(4);
+    private final ExecutorService pool = Executors.newSingleThreadExecutor();
+
+    @AfterEach
+    public void tearDown() {
+        pool.shutdownNow();
+    }
+
     @Test
     public void testLock() throws Exception {
-        int lockId = 10086;
-        SegmentLock lock = new SegmentLock(4);
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        pool.execute(() -> {
-            System.out.println("before lock A");
-            lock.lockInterruptibleSafe(lockId);
-            System.out.println("after lock A");
-        });
+        lock.lockInterruptibleSafe(1);
 
-        pool.execute(() -> {
-            System.out.println("before lock AA");
-            lock.lockInterruptibleSafe(lockId);
-            System.out.println("after lock AA");
-        });
-
-        Thread.sleep(10000);
+        // 其他分段不受影响
+        pool.submit(() -> lock.lockInterruptibleSafe(2)).get(5, TimeUnit.SECONDS);
+        // 5 与 1 属于同一个分段
+        Future<?> sameSegment = pool.submit(() -> lock.lockInterruptibleSafe(5));
+        assertThrows(TimeoutException.class, () -> sameSegment.get(50, TimeUnit.MILLISECONDS));
     }
 
     @Test
     public void testUnLock() throws Exception {
-        int lockId = 10086;
-        SegmentLock lock = new SegmentLock(4);
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        pool.execute(() -> {
-            System.out.println("before lock A");
-            lock.lockInterruptibleSafe(lockId);
-            System.out.println("after lock A");
-            try {
-                Thread.sleep(5000);
-            }catch (Exception ignore) {
-            }
-            lock.unlock(lockId);
-        });
+        lock.lockInterruptibleSafe(1);
+        Future<?> waiting = pool.submit(() -> lock.lockInterruptibleSafe(1));
+        assertThrows(TimeoutException.class, () -> waiting.get(50, TimeUnit.MILLISECONDS));
 
-        pool.execute(() -> {
-            System.out.println("before lock AA");
-            lock.lockInterruptibleSafe(lockId);
-            System.out.println("after lock AA");
-        });
+        lock.unlock(1);
+        waiting.get(5, TimeUnit.SECONDS);
+    }
 
-        Thread.sleep(10000);
+    @Test
+    public void testInterrupt() throws Exception {
+        lock.lockInterruptibleSafe(1);
+        Future<?> waiting = pool.submit(() -> {
+            assertThrows(InterruptedException.class, () -> lock.lockInterruptible(1));
+        });
+        assertThrows(TimeoutException.class, () -> waiting.get(50, TimeUnit.MILLISECONDS));
+
+        pool.shutdownNow();
+        waiting.get(5, TimeUnit.SECONDS);
     }
 
 }

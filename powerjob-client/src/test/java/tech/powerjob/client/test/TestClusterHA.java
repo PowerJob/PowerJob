@@ -2,6 +2,7 @@ package tech.powerjob.client.test;
 
 import com.alibaba.fastjson.JSONObject;
 import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import tech.powerjob.common.response.JobInfoDTO;
 import tech.powerjob.common.response.ResultDTO;
@@ -14,6 +15,7 @@ import tech.powerjob.common.utils.CommonUtils;
  * @since 2024/8/11
  */
 @Slf4j
+@Disabled("requires a running server, only for manual test")
 public class TestClusterHA extends ClientInitializer {
 
     @Test

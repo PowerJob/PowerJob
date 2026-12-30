@@ -5,6 +5,7 @@ import tech.powerjob.common.enums.ProcessorType;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.request.http.SaveJobInfoRequest;
 import tech.powerjob.common.response.ResultDTO;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.ForkJoinPool;
@@ -15,6 +16,7 @@ import java.util.concurrent.ForkJoinPool;
  * @author tjq
  * @since 1/16/21
  */
+@Disabled("requires a running server, only for manual test")
 class TestConcurrencyControl extends ClientInitializer {
 
     @Test

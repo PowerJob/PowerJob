@@ -4,6 +4,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.google.common.collect.Lists;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import tech.powerjob.client.PowerJobClient;
 import tech.powerjob.common.enums.ExecuteType;
@@ -23,6 +24,7 @@ import tech.powerjob.common.response.ResultDTO;
  * @since 2020/4/15
  */
 @Slf4j
+@Disabled("requires a running server, only for manual test")
 class TestClient extends ClientInitializer {
 
     public static final long JOB_ID = 1L;
