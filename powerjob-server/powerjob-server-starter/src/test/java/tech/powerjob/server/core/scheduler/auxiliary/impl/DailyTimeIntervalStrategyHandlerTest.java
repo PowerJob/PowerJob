@@ -5,7 +5,9 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.time.DateFormatUtils;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import tech.powerjob.common.OmsConstant;
 import tech.powerjob.common.exception.PowerJobException;
@@ -13,6 +15,7 @@ import tech.powerjob.common.serialize.JsonUtils;
 
 import java.util.List;
 import java.util.Set;
+import java.util.TimeZone;
 
 /**
  * DailyTimeIntervalStrategyHandler
@@ -23,6 +26,21 @@ import java.util.Set;
 class DailyTimeIntervalStrategyHandlerTest {
 
     private static final DailyTimeIntervalStrategyHandler HD = new DailyTimeIntervalStrategyHandler();
+
+    private static final TimeZone ORIGIN_TIME_ZONE = TimeZone.getDefault();
+
+    /**
+     * 按 JVM 默认时区计算，下面的时间戳都是东八区的
+     */
+    @BeforeAll
+    static void setTimeZone() {
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+    }
+
+    @AfterAll
+    static void restoreTimeZone() {
+        TimeZone.setDefault(ORIGIN_TIME_ZONE);
+    }
 
     @Test
     void calculateInRangeTime() {

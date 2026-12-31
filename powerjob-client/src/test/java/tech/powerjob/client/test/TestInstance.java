@@ -1,6 +1,7 @@
 package tech.powerjob.client.test;
 
 import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import tech.powerjob.common.request.http.RunJobRequest;
 import tech.powerjob.common.request.query.InstancePageQuery;
@@ -17,6 +18,7 @@ import tech.powerjob.common.serialize.JsonUtils;
  * @since 2025/8/17
  */
 @Slf4j
+@Disabled("requires a running server, only for manual test")
 public class TestInstance extends ClientInitializer {
 
     private static final Long jobId = 1L;

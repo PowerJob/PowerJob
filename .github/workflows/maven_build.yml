@@ -19,7 +19,7 @@ jobs:
         with:
           java-version: '8'
           distribution: 'temurin'
-      - run: mvn -B clean package -Pdev -DskipTests --file pom.xml
+      - run: mvn -B clean package -Pdev --file pom.xml
       - run: mkdir staging && cp powerjob-server/powerjob-server-starter/target/*.jar staging/powerjob-server.jar && cp powerjob-client/target/*.jar staging/powerjob-client.jar && cp powerjob-worker-agent/target/*.jar staging/powerjob-agent.jar && cp powerjob-worker-spring-boot-starter/target/*.jar staging/powerjob-worker-spring-boot-starter.jar
       - uses: actions/upload-artifact@v4
         with:
