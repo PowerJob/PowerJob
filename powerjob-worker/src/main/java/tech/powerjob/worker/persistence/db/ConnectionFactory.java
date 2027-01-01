@@ -43,8 +43,13 @@ public class ConnectionFactory {
     private final String H2_BASE_PATH = PowerFileUtils.workspace() + "/h2/";
     private final String H2_DIRECTORY_NAME = CommonUtils.genUUID();
     private final String H2_PATH = H2_BASE_PATH + H2_DIRECTORY_NAME + "/";
-    private final String DISK_JDBC_URL = String.format("jdbc:h2:file:%s" + DB_NAME + ";DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false", H2_PATH);
-    private final String MEMORY_JDBC_URL = String.format("jdbc:h2:mem:%spowerjob_worker_db;DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false", H2_PATH);
+    /**
+     * 关闭 H2 的查询结果缓存：查询正好碰上另一个连接提交时，H2 可能把旧结果当作最新结果缓存，同一个连接重复该查询会一直拿到旧结果，直到有新的写入或新的连接，实例可能因此长时间显示运行中。
+     * H2 2.3.232 已修复，但要求 Java 11，支持 Java 8 期间不能去掉。<a href="https://github.com/h2database/h2database/issues/3894">h2database#3894</a>
+     */
+    private static final String DISABLE_RESULT_CACHE = ";OPTIMIZE_REUSE_RESULTS=FALSE";
+    private final String DISK_JDBC_URL = String.format("jdbc:h2:file:%s" + DB_NAME + ";DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false" + DISABLE_RESULT_CACHE, H2_PATH);
+    private final String MEMORY_JDBC_URL = String.format("jdbc:h2:mem:%spowerjob_worker_db;DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false" + DISABLE_RESULT_CACHE, H2_PATH);
 
     public Connection getConnection() throws SQLException {
         return dataSource.getConnection();
