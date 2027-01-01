@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
 /**
  * AbstractDfsServiceTest
  *
@@ -29,9 +31,7 @@ public abstract class AbstractDfsServiceTest {
     void testBaseFileOperation() throws Exception {
 
         Optional<DFsService> aliOssServiceOpt = fetchService();
-        if (!aliOssServiceOpt.isPresent()) {
-            return;
-        }
+        assumeTrue(aliOssServiceOpt.isPresent(), "the storage service is not configured");
 
         DFsService aliOssService = aliOssServiceOpt.get();
 
@@ -79,9 +79,7 @@ public abstract class AbstractDfsServiceTest {
     @Test
     void testFileNotExist() throws Exception {
         Optional<DFsService> aliOssServiceOpt = fetchService();
-        if (!aliOssServiceOpt.isPresent()) {
-            return;
-        }
+        assumeTrue(aliOssServiceOpt.isPresent(), "the storage service is not configured");
         Optional<FileMeta> metaOpt = aliOssServiceOpt.get().fetchFileMeta(new FileLocation().setBucket("tjq").setName("yhz"));
         assert !metaOpt.isPresent();
     }

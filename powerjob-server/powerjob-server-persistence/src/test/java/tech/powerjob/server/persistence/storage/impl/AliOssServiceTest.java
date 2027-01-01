@@ -1,7 +1,6 @@
 package tech.powerjob.server.persistence.storage.impl;
 
 import com.aliyun.oss.common.utils.AuthUtils;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import tech.powerjob.server.extension.dfs.DFsService;
@@ -15,7 +14,6 @@ import java.util.Optional;
  * @author tjq
  * @since 2023/7/30
  */
-@Slf4j
 class AliOssServiceTest extends AbstractDfsServiceTest {
 
     private static final String BUCKET = "power-job";
@@ -30,8 +28,6 @@ class AliOssServiceTest extends AbstractDfsServiceTest {
         String secretAccessKey = StringUtils.trim(System.getenv(AuthUtils.SECRET_KEY_ENV_VAR));
 
         String bucket = Optional.ofNullable(System.getenv("POWERJOB_OSS_BUEKCT")).orElse(BUCKET);
-
-        log.info("[AliOssServiceTest] ak: {}, sk: {}", accessKeyId, secretAccessKey);
 
         if (StringUtils.isAnyEmpty(accessKeyId, secretAccessKey)) {
             return Optional.empty();

@@ -2,6 +2,7 @@ package tech.powerjob.worker.persistence;
 
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.springframework.util.StopWatch;
 import tech.powerjob.worker.common.constants.StoreStrategy;
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * @since 2024/2/4
  */
 @Slf4j(topic = "PERFORMANCE_TEST_LOGGER")
+@Disabled("compares the performance with and without the index on status, only for manual test")
 public class TaskDAOPerformanceTest extends AbstractTaskDAOTest {
 
     private static final int INSERT_NUM = 100000;

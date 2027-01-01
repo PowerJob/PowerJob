@@ -1,5 +1,6 @@
 package tech.powerjob.server.test;
 
+import org.apache.commons.lang3.time.DateUtils;
 import org.assertj.core.util.Lists;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -10,15 +11,18 @@ import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.common.enums.TimeExpressionType;
 import tech.powerjob.common.enums.WorkflowInstanceStatus;
 import tech.powerjob.common.utils.NetUtils;
+import tech.powerjob.server.core.scheduler.CleanService;
 import tech.powerjob.server.persistence.remote.model.InstanceInfoDO;
 import tech.powerjob.server.persistence.remote.model.JobInfoDO;
 import tech.powerjob.server.persistence.remote.model.OmsLockDO;
 import tech.powerjob.server.persistence.remote.model.WorkflowInstanceInfoDO;
+import tech.powerjob.server.persistence.remote.model.WorkflowNodeInfoDO;
 import tech.powerjob.server.persistence.remote.model.brief.BriefInstanceInfo;
 import tech.powerjob.server.persistence.remote.repository.InstanceInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.JobInfoRepository;
 import tech.powerjob.server.persistence.remote.repository.OmsLockRepository;
 import tech.powerjob.server.persistence.remote.repository.WorkflowInstanceInfoRepository;
+import tech.powerjob.server.persistence.remote.repository.WorkflowNodeInfoRepository;
 
 import javax.annotation.Resource;
 import java.util.Date;
@@ -55,6 +59,10 @@ public class RepositoryTest {
     private InstanceInfoRepository instanceInfoRepository;
     @Resource
     private WorkflowInstanceInfoRepository workflowInstanceInfoRepository;
+    @Resource
+    private WorkflowNodeInfoRepository workflowNodeInfoRepository;
+    @Resource
+    private CleanService cleanService;
 
     /**
      * 需要证明批量写入失败后会回滚
@@ -180,6 +188,22 @@ public class RepositoryTest {
         assertTrue(workflowInstanceInfoRepository.findByWfInstanceId(recent).isPresent());
     }
 
+    /**
+     * 只清理一天前创建、且没有工作流 ID 的节点
+     */
+    @Test
+    public void testCleanWorkflowNodeInfo() {
+        long expired = saveWorkflowNode(null, 26);
+        long recent = saveWorkflowNode(null, 22);
+        long used = saveWorkflowNode(1L, 26);
+
+        cleanService.cleanWorkflowNodeInfo();
+
+        assertFalse(workflowNodeInfoRepository.existsById(expired));
+        assertTrue(workflowNodeInfoRepository.existsById(recent));
+        assertTrue(workflowNodeInfoRepository.existsById(used));
+    }
+
     private JobInfoDO saveJob(long appId, SwitchableStatus status, TimeExpressionType type, long nextTriggerTime) {
         JobInfoDO job = new JobInfoDO();
         job.setAppId(appId);
@@ -211,6 +235,17 @@ public class RepositoryTest {
         instance.setGmtCreate(gmtModified);
         instance.setGmtModified(gmtModified);
         return workflowInstanceInfoRepository.saveAndFlush(instance).getWfInstanceId();
+    }
+
+    private long saveWorkflowNode(Long workflowId, int hoursAgo) {
+        WorkflowNodeInfoDO node = new WorkflowNodeInfoDO();
+        node.setAppId(1L);
+        node.setWorkflowId(workflowId);
+        node.setEnable(true);
+        node.setSkipWhenFailed(false);
+        node.setGmtCreate(DateUtils.addHours(new Date(), -hoursAgo));
+        node.setGmtModified(new Date());
+        return workflowNodeInfoRepository.saveAndFlush(node).getId();
     }
 
 }
