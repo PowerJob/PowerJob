@@ -241,7 +241,7 @@ public class MySqlSeriesDfsService extends AbstractDFsService {
         final long targetTs = DateUtils.addDays(new Date(System.currentTimeMillis()), -days).getTime();
         final String targetDeleteTime = CommonUtils.formatTime(targetTs);
         log.info("[MySqlSeriesDfsService] start to cleanExpiredFiles, targetDeleteTime: {}", targetDeleteTime);
-        String fSQL = dSQLPrefix.concat(String.format(" where gmt_modified < '%s'", targetDeleteTime));
+        String fSQL = dSQLPrefix.concat(String.format(" where bucket='%s' AND gmt_modified < '%s'", bucket, targetDeleteTime));
         log.info("[MySqlSeriesDfsService] cleanExpiredFiles SQL: {}", fSQL);
         executeDelete(fSQL);
     }
