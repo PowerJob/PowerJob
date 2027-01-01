@@ -10,6 +10,7 @@ import tech.powerjob.worker.persistence.TaskDO;
 import tech.powerjob.worker.persistence.TaskPersistenceService;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -104,7 +105,7 @@ class ParentTaskHolder {
      */
     void discardSubTasks() {
         if (!parentTaskIds.isEmpty()) {
-            String condition = String.format("status = %d and task_id in %s", TaskStatus.WAITING_DISPATCH.getValue(), CommonUtils.getInStringCondition(parentTaskIds));
+            String condition = String.format(Locale.ROOT, "status = %d and task_id in %s", TaskStatus.WAITING_DISPATCH.getValue(), CommonUtils.getInStringCondition(parentTaskIds));
             taskPersistenceService.getTaskByQuery(instanceId, condition).forEach(this::abandon);
         }
         newTaskId2AbandonedTask.forEach((newTaskId, task) -> {
@@ -129,7 +130,7 @@ class ParentTaskHolder {
         if (subParentTaskIds.isEmpty()) {
             return subParentTaskIds;
         }
-        String condition = String.format("status in (%d, %d, %d) and task_id in %s", TaskStatus.DISPATCH_SUCCESS_WORKER_UNCHECK.getValue(), TaskStatus.WORKER_RECEIVED.getValue(), TaskStatus.WORKER_PROCESSING.getValue(), CommonUtils.getInStringCondition(subParentTaskIds));
+        String condition = String.format(Locale.ROOT, "status in (%d, %d, %d) and task_id in %s", TaskStatus.DISPATCH_SUCCESS_WORKER_UNCHECK.getValue(), TaskStatus.WORKER_RECEIVED.getValue(), TaskStatus.WORKER_PROCESSING.getValue(), CommonUtils.getInStringCondition(subParentTaskIds));
         return taskPersistenceService.getTaskByQuery(instanceId, condition).stream().map(TaskDO::getTaskId).collect(Collectors.toList());
     }
 

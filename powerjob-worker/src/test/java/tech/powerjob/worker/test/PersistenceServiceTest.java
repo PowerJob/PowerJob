@@ -13,6 +13,7 @@ import tech.powerjob.worker.persistence.TaskPersistenceService;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -110,6 +111,21 @@ public class PersistenceServiceTest {
         List<String> taskIds = taskPersistenceService.getAllUnFinishedTaskByAddress(instanceId, WORKER).stream()
                 .map(TaskDO::getTaskId).sorted().collect(Collectors.toList());
         assertEquals(Lists.newArrayList("processing", "received"), taskIds);
+    }
+
+    /**
+     * 印地语等语言环境使用自己的数字，不能写进 SQL
+     */
+    @Test
+    public void testQueryConditionsDoNotDependOnLocale() {
+        Locale originalLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("hi-IN-u-nu-deva"));
+        try {
+            testGetAllUnFinishedTaskByAddress();
+            testUpdateLostTasks();
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, originalLocale);
+        }
     }
 
     private void assertFinishedAndOtherTasksNotChanged() {

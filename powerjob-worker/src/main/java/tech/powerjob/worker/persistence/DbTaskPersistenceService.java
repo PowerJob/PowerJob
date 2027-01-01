@@ -19,6 +19,7 @@ import tech.powerjob.worker.persistence.db.TaskDAOImpl;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -125,7 +126,7 @@ public class DbTaskPersistenceService implements TaskPersistenceService {
         SimpleTaskQuery query = new SimpleTaskQuery();
         query.setInstanceId(instanceId);
         String queryConditionFormat = "address in %s and status not in (%d, %d)";
-        String queryCondition = String.format(queryConditionFormat, CommonUtils.getInStringCondition(addressList), TaskStatus.WORKER_PROCESS_FAILED.getValue(), TaskStatus.WORKER_PROCESS_SUCCESS.getValue());
+        String queryCondition = String.format(Locale.ROOT, queryConditionFormat, CommonUtils.getInStringCondition(addressList), TaskStatus.WORKER_PROCESS_FAILED.getValue(), TaskStatus.WORKER_PROCESS_SUCCESS.getValue());
         query.setQueryCondition(queryCondition);
         log.debug("[TaskPersistenceService] updateLostTasks-QUERY-SQL: {}", query.getQueryCondition());
 
@@ -183,7 +184,7 @@ public class DbTaskPersistenceService implements TaskPersistenceService {
     @Override
     public List<TaskDO> getAllUnFinishedTaskByAddress(Long instanceId, String address) {
         try {
-            String condition = String.format("status not in (%d, %d)", TaskStatus.WORKER_PROCESS_SUCCESS.getValue(), TaskStatus.WORKER_PROCESS_FAILED.getValue());
+            String condition = String.format(Locale.ROOT, "status not in (%d, %d)", TaskStatus.WORKER_PROCESS_SUCCESS.getValue(), TaskStatus.WORKER_PROCESS_FAILED.getValue());
 
             SimpleTaskQuery query = new SimpleTaskQuery();
             query.setInstanceId(instanceId);
