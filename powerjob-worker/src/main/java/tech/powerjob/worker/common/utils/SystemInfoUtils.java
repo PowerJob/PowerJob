@@ -7,6 +7,7 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.OperatingSystemMXBean;
 import java.math.RoundingMode;
 import java.text.NumberFormat;
+import java.util.Locale;
 
 /**
  * 系统信息工具，用于采集监控指标
@@ -16,7 +17,8 @@ import java.text.NumberFormat;
  */
 public class SystemInfoUtils {
 
-    private static final NumberFormat NF = NumberFormat.getNumberInstance();
+    // 格式化后还要解析，不能使用默认语言环境：德语、法语等环境的小数点是逗号
+    private static final NumberFormat NF = NumberFormat.getNumberInstance(Locale.ROOT);
     static {
         NF.setMaximumFractionDigits(4);
         NF.setMinimumFractionDigits(4);
