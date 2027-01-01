@@ -3,7 +3,10 @@ package tech.powerjob.server.core.scheduler.auxiliary.impl;
 import org.junit.jupiter.api.Test;
 
 import java.text.SimpleDateFormat;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Calendar;
+import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -18,7 +21,7 @@ class DailyTimeIntervalBoundaryTest {
     }
 
     private static long at(String time) throws Exception {
-        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").parse(time).getTime();
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).parse(time).getTime();
     }
 
     @Test
@@ -62,6 +65,42 @@ class DailyTimeIntervalBoundaryTest {
     void honorsHistoricalStartWithoutDependingOnTheWallClock() throws Exception {
         assertEquals(Long.valueOf(at("2000-01-02 18:00:00")), handler.calculateNextTriggerTime(
                 at("2000-01-01 17:50:00"), expression(30, "MINUTES", "[]"), at("2000-01-02 12:00:00"), null));
+    }
+
+    @Test
+    void triggersOnTheRightWeekdayInEnglish() {
+        assertWeekdays(Locale.US);
+    }
+
+    @Test
+    void triggersOnTheRightWeekdayInThaiWhichUsesTheBuddhistCalendar() {
+        assertWeekdays(Locale.forLanguageTag("th-TH"));
+    }
+
+    @Test
+    void triggersOnTheRightWeekdayInTheJapaneseImperialCalendar() {
+        assertWeekdays(new Locale("ja", "JP", "JP"));
+    }
+
+    /**
+     * Checks every day of four years against java.time, including the ends of weeks, months and years and a leap day
+     */
+    private void assertWeekdays(Locale locale) {
+        Locale originalLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, locale);
+        try {
+            for (LocalDate day = LocalDate.of(2026, 1, 1); day.getYear() < 2030; day = day.plusDays(1)) {
+                String rule = expression(30, "MINUTES", "[" + day.getDayOfWeek().getValue() + "]");
+                assertEquals(at(day, 18), handler.calculateNextTriggerTime(at(day, 17), rule, null, null), day.toString());
+                assertEquals(at(day.plusDays(7), 18), handler.calculateNextTriggerTime(at(day, 20), rule, null, null), day.toString());
+            }
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, originalLocale);
+        }
+    }
+
+    private static Long at(LocalDate day, int hour) {
+        return day.atTime(hour, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
 
     @Test

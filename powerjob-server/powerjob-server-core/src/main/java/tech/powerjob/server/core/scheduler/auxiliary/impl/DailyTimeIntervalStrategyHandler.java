@@ -17,6 +17,7 @@ import tech.powerjob.server.core.scheduler.auxiliary.TimingStrategyHandler;
 import java.io.Serializable;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -98,7 +99,8 @@ public class DailyTimeIntervalStrategyHandler implements TimingStrategyHandler {
      */
     static Long calculateInRangeTime(Long time, DailyTimeIntervalExpress ep) {
 
-        Calendar calendar = Calendar.getInstance();
+        // 固定使用公历：泰语等环境的默认日历是佛历，年份不能用于计算星期。时区仍与默认日历一致
+        Calendar calendar = new GregorianCalendar(Calendar.getInstance().getTimeZone());
         calendar.setTime(new Date(time));
 
         int year = calendar.get(Calendar.YEAR);
