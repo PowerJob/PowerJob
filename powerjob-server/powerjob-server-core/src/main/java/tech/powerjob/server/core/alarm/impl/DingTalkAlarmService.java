@@ -66,7 +66,8 @@ public class DingTalkAlarmService implements Alarmable {
                         return dingTalkUtils.fetchUserIdByMobile(phone);
                     } catch (PowerJobException ignore) {
                         return EMPTY_TAG;
-                    } catch (Exception ignore) {
+                    } catch (Exception e) {
+                        log.warn("[DingTalkAlarmService] fetch userId failed, reason is {}", e.getMessage());
                         return null;
                     }
                 });
@@ -99,7 +100,7 @@ public class DingTalkAlarmService implements Alarmable {
         String appKey = environment.getProperty(PowerJobServerConfigKey.DING_APP_KEY);
         String appSecret = environment.getProperty(PowerJobServerConfigKey.DING_APP_SECRET);
 
-        log.info("[DingTalkAlarmService] init with appKey:{},appSecret:{},agentId:{}", appKey, appSecret, agentId);
+        log.info("[DingTalkAlarmService] init with appKey:{},agentId:{}", appKey, agentId);
 
         if (StringUtils.isAnyBlank(agentId, appKey, appSecret)) {
             log.warn("[DingTalkAlarmService] cannot get agentId, appKey, appSecret at the same time, this service is unavailable");

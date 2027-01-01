@@ -7,6 +7,7 @@ import tech.powerjob.server.extension.alarm.AlarmTarget;
 import tech.powerjob.server.extension.alarm.Alarm;
 import tech.powerjob.server.extension.alarm.Alarmable;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.RequestBody;
 import org.springframework.stereotype.Service;
@@ -44,14 +45,22 @@ public class WebHookAlarmService implements Alarmable {
                 webHook = HTTP_PROTOCOL_PREFIX + webHook;
             }
 
+            HttpUrl url = HttpUrl.parse(webHook);
+            if (url == null) {
+                log.warn("[WebHookAlarmService] invalid webhook url of user[{}], ignore the alarm: {}", user.getName(), alarm.fetchTitle());
+                return;
+            }
+            // 地址的路径和参数里可能有 token，日志只保留协议、域名和端口
+            String safeUrl = url.redact();
+
             MediaType jsonType = MediaType.parse(OmsConstant.JSON_MEDIA_TYPE);
             RequestBody requestBody = RequestBody.create(jsonType, JSONObject.toJSONString(alarm));
 
             try {
                 String response = HttpUtils.post(webHook, requestBody);
-                log.info("[WebHookAlarmService] invoke webhook[url={}] successfully, response is {}", webHook, response);
+                log.info("[WebHookAlarmService] invoke webhook[url={}] successfully, response is {}", safeUrl, response);
             }catch (Exception e) {
-                log.warn("[WebHookAlarmService] invoke webhook[url={}] failed!", webHook, e);
+                log.warn("[WebHookAlarmService] invoke webhook[url={}] failed!", safeUrl, e);
             }
         });
     }
