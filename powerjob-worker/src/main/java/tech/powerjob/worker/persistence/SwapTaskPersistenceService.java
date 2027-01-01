@@ -1,9 +1,11 @@
 package tech.powerjob.worker.persistence;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import lombok.extern.slf4j.Slf4j;
 import tech.powerjob.common.PowerJobDKey;
+import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enhance.SafeRunnable;
 import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.utils.CollectionUtils;
@@ -18,6 +20,7 @@ import tech.powerjob.worker.pojo.model.InstanceInfo;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -74,10 +77,14 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     private final Lock moveLock = new ReentrantLock(true);
 
     /**
-     * 保险措施，当外部数据长时间空时，至少能顺利结束任务，而不是一直卡着
+     * 从什么时候开始，一直无法从外部存储读出任务（读取失败，或者没有更多内容）。超过最大时间后视为丢失，让实例失败，而不是一直卡着
      */
     private long lastExternalPendingEmptyTime = -1;
     private static final long MAX_EXTERNAL_PENDING_WAIT_TIME = 600000;
+    /**
+     * 不为空时，外部存储中的任务已经丢失，实例只能失败
+     */
+    private volatile String lossReason;
 
     /**
      * 默认最大活跃任务数量
@@ -179,11 +186,19 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         if (canUseSwap && dbNum > maxActiveTaskNum) {
 
             // 上层保证启用 SWAP 的任务，batchSave 的都是等待调度的任务，不会参与真正的运行
-            boolean persistPendingTaskRes = getExternalTaskPersistenceService().persistPendingTask(tasks);
+            boolean persistPendingTaskRes;
+            // 写入和计数之间不能清空外部存储，否则文件里没有任务，数量却不为 0，会被误认为丢失
+            synchronized (this) {
+                // 等待期间可能刚清空。这一批也已经作废，不能写入新的文件
+                if (isSubmittedByDiscardedTask(tasks.get(0))) {
+                    return false;
+                }
+                persistPendingTaskRes = getExternalTaskPersistenceService().persistPendingTask(tasks);
 
-            // 仅成功情况累加（按严格模式累加），防止出现任务无法停止的问题。文件系统实际应该比较稳定，此处出错概率不高
-            if (persistPendingTaskRes) {
-                externalPendingRecordNum.add(tasks.size());
+                // 仅成功情况累加（按严格模式累加），防止出现任务无法停止的问题。文件系统实际应该比较稳定，此处出错概率不高
+                if (persistPendingTaskRes) {
+                    externalPendingRecordNum.add(tasks.size());
+                }
             }
 
             log.debug("[SwapTaskPersistenceService-{}] too many tasks at runtime(dbRecordNum: {}), SWAP enabled, persistence result: {}, externalPendingRecordNum: {}", instanceId, dbNum, persistPendingTaskRes, externalPendingRecordNum);
@@ -240,11 +255,20 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         return discardedParentTaskIds.stream().anyMatch(parentTaskId -> taskId.startsWith(parentTaskId + "."));
     }
 
+    /**
+     * 只看直接提交它的任务，因为上级任务作废后，正在执行的下级任务仍然可以提交
+     */
+    private boolean isSubmittedByDiscardedTask(TaskDO task) {
+        int index = task.getTaskId().lastIndexOf('.');
+        return index > 0 && discardedParentTaskIds.contains(task.getTaskId().substring(0, index));
+    }
+
     private static boolean isRootTask(TaskDO task) {
         return TaskConstant.ROOT_TASK_NAME.equals(task.getTaskName());
     }
 
-    private void clearExternalTasks() {
+    private synchronized void clearExternalTasks() {
+        lossReason = null;
         // 先清空计数，这样即使新文件创建失败，搬运线程也不会读取已经关闭的文件
         movingInTasks.clear();
         externalPendingRecordNum.reset();
@@ -253,6 +277,11 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         // 关闭时会删除文件
         CommonUtils.executeIgnoreException(() -> externalTaskPersistenceService.close());
         externalTaskPersistenceService = new ExternalTaskFileSystemPersistenceService(instanceId, needResult);
+    }
+
+    @Override
+    public Optional<String> getLossReason() {
+        return Optional.ofNullable(lossReason);
     }
 
     @Override
@@ -318,6 +347,12 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
 
     private class YuGong extends SafeRunnable {
 
+        /**
+         * 提前创建，避免在循环的 try 之外分配内存，内存不足时更容易恢复
+         */
+        private final BooleanSupplier moveOut = this::moveOutFinishedTask;
+        private final BooleanSupplier moveIn = this::moveInPendingTask;
+
         @Override
         protected void run0() {
             while (true) {
@@ -329,25 +364,40 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
                 CommonUtils.easySleep(scheduleRateMs);
 
                 // 顺序很关键，先移出才有空间移入
-                moveBatchByBatch(this::moveOutFinishedTask);
-                moveBatchByBatch(this::moveInPendingTask);
+                moveBatchByBatch(moveOut);
+                moveBatchByBatch(moveIn);
             }
         }
 
         /**
          * 逐批搬运，直到不需要继续，或实例已经结束
+         * 搬运线程没有替补，出错后不能退出，等待下次扫描时重试
          *
          * @param moveOneBatch 搬运一批，返回是否需要继续
          */
         private void moveBatchByBatch(BooleanSupplier moveOneBatch) {
-            boolean goOn = true;
-            while (goOn) {
-                moveLock.lock();
-                try {
-                    goOn = !finished && moveOneBatch.getAsBoolean();
-                } finally {
-                    moveLock.unlock();
+            try {
+                boolean goOn = true;
+                while (goOn) {
+                    moveLock.lock();
+                    try {
+                        goOn = !finished && moveOneBatch.getAsBoolean();
+                    } finally {
+                        moveLock.unlock();
+                    }
                 }
+            } catch (Throwable t) {
+                logError("move tasks failed, will try again later", t);
+            }
+        }
+
+        /**
+         * 内存不足时，写日志也可能抛出 Error
+         */
+        private void logError(String message, Throwable t) {
+            try {
+                log.error("[SwapTaskPersistenceService-{}] {}", instanceId, message, t);
+            } catch (Throwable ignore) {
             }
         }
 
@@ -369,23 +419,32 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
                 return false;
             }
 
+            String reason = "the file has no more content";
             if (movingInTasks.isEmpty()) {
-                movingInTasks = getExternalTaskPersistenceService().readPendingTask();
+                try {
+                    movingInTasks = getExternalTaskPersistenceService().readPendingTask();
+                } catch (JsonProcessingException e) {
+                    logError("the file of pending tasks is damaged", e);
+                    markAsLost("the file is damaged");
+                    return false;
+                } catch (Throwable t) {
+                    logError("read pending tasks failed, will try again later", t);
+                    reason = t.toString();
+                }
             }
 
             // 队列空则跳出循环，等待下一次扫描
             if (CollectionUtils.isEmpty(movingInTasks)) {
 
-                // 走到此处，会满足 DB有可用空间，当文件一直空数据。如果这个过程长期维持，则说明某些地方产生了异常导致判定失准，需要及时止损
+                // 走到此处，会满足 DB有可用空间，文件里应该还有任务，但读不出来。如果这个过程长期维持，则说明任务已经丢失，需要及时止损
                 if (lastExternalPendingEmptyTime < 0) {
                     lastExternalPendingEmptyTime = System.currentTimeMillis();
                 }
 
-                // 超时机制，处理：DB 存在可导入空间但长期无法拉到数据，同时 externalPendingRecordNum 一直非0导致任务无法判定结束的情况
+                // 超时机制，处理：DB 存在可导入空间但长期无法拉到数据，同时 externalPendingRecordNum 一直非0导致任务无法判定结束的情况。不能清零，否则没有执行的任务会被忽略，实例显示成功
                 long offset = System.currentTimeMillis() - lastExternalPendingEmptyTime;
                 if (offset > MAX_EXTERNAL_PENDING_WAIT_TIME) {
-                    log.warn("[SwapTaskPersistenceService-{}] [moveInPendingTask] Unable to get tasks from external files for a long time, unexpected things may have happened(lastExternalPendingEmptyTime: {}, offsetFromNow: {}). System will reset externalPendingRecordNum so that the task can end(before reset externalPendingRecordNum: {}).", instanceId, lastExternalPendingEmptyTime, offset, externalPendingRecordNum);
-                    externalPendingRecordNum.reset();
+                    markAsLost(reason);
                     return false;
                 }
 
@@ -414,6 +473,11 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
                 return false;
             }
             return true;
+        }
+
+        private void markAsLost(String reason) {
+            lossReason = String.format(Locale.ROOT, SystemInstanceResult.SUB_TASKS_LOST, externalPendingRecordNum.sum(), reason);
+            log.error("[SwapTaskPersistenceService-{}] [moveInPendingTask] the instance will fail: {}", instanceId, lossReason);
         }
 
         private void skipSavedTasks(List<TaskDO> tasks) {
@@ -504,9 +568,16 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
             }
 
             // 初始化 SWAP 相关内容
-            this.externalTaskPersistenceService = new ExternalTaskFileSystemPersistenceService(instanceId, needResult);
+            ExternalTaskPersistenceService newService = new ExternalTaskFileSystemPersistenceService(instanceId, needResult);
+            try {
+                new Thread(new YuGong(), "PJ-YuGong-" + instanceId).start();
+            } catch (Throwable t) {
+                // 无法创建线程时不能启用，否则写入文件的任务不会再搬运。下次写入时重新初始化
+                CommonUtils.executeIgnoreException(newService::close);
+                throw t;
+            }
+            this.externalTaskPersistenceService = newService;
             this.swapEnabled = true;
-            new Thread(new YuGong(), "PJ-YuGong-" + instanceId).start();
 
             return externalTaskPersistenceService;
         }

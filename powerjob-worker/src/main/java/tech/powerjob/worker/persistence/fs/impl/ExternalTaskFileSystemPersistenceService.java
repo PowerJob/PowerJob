@@ -30,6 +30,11 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
 
     private final FsService resultFsService;
 
+    /**
+     * 已经从文件读出，但还没有解析成功的内容。解析时可能因为内存不足等原因失败，需要保留到下次
+     */
+    private String unparsedPendingTasks;
+
     private static final String PENDING_FILE_NAME = "%d-pending";
     private static final String RESULT_FILE_NAME = "%d-result";
 
@@ -77,10 +82,13 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
     }
 
     @Override
-    @SneakyThrows
-    public List<TaskDO> readPendingTask() {
-        String pendingTaskStr = pendingFsService.readLine();
-        return str2TaskDoList(pendingTaskStr);
+    public List<TaskDO> readPendingTask() throws IOException {
+        if (unparsedPendingTasks == null) {
+            unparsedPendingTasks = pendingFsService.readLine();
+        }
+        List<TaskDO> tasks = str2TaskDoList(unparsedPendingTasks);
+        unparsedPendingTasks = null;
+        return tasks;
     }
 
     @Override

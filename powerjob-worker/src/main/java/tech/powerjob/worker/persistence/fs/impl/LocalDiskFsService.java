@@ -1,5 +1,6 @@
 package tech.powerjob.worker.persistence.fs.impl;
 
+import com.google.common.base.Utf8;
 import com.google.common.io.ByteStreams;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
@@ -27,8 +28,20 @@ public class LocalDiskFsService implements FsService {
 
     private final File file;
     private final RandomAccessFile writer;
+    /**
+     * 已经完整写入的行的总字节数
+     */
+    private long writtenSize;
 
-    private final BufferedReader bufferedReader;
+    private final FileInputStream inputStream;
+    /**
+     * 为空时需要从 {@link #readSize} 开始重新读取
+     */
+    private BufferedReader bufferedReader;
+    /**
+     * {@link #readLine()} 已经完整读取的行的总字节数
+     */
+    private long readSize;
 
     @SneakyThrows
     public LocalDiskFsService(String keyword) {
@@ -41,7 +54,8 @@ public class LocalDiskFsService implements FsService {
         this.writer = new RandomAccessFile(file, "rw");
         // 清空可能残留的内容
         this.writer.setLength(0);
-        this.bufferedReader = newReader(new FileInputStream(file));
+        this.inputStream = new FileInputStream(file);
+        this.bufferedReader = newReader(inputStream);
 
         log.info("[LocalDiskFsService] new LocalDiskFsService successfully, path: {}", filePath);
     }
@@ -53,14 +67,20 @@ public class LocalDiskFsService implements FsService {
      */
     @Override
     public synchronized void writeLine(String content) throws IOException {
-        long position = writer.getFilePointer();
+        byte[] line = content.concat("\n").getBytes(StandardCharsets.UTF_8);
+        // 上次写入失败，并且没能清除。这部分内容可能已经读到缓冲区里，因此需要重新读取
+        if (writer.getFilePointer() != writtenSize) {
+            writer.setLength(writtenSize);
+            bufferedReader = null;
+        }
         try {
-            writer.write(content.concat("\n").getBytes(StandardCharsets.UTF_8));
+            writer.write(line);
         } catch (IOException e) {
             // 可能已经写入了一部分（比如磁盘写满），需要清除，否则会和下一行连在一起，两行都无法解析
-            writer.setLength(position);
+            writer.setLength(writtenSize);
             throw e;
         }
+        writtenSize += line.length;
     }
 
     /**
@@ -70,13 +90,32 @@ public class LocalDiskFsService implements FsService {
      */
     @Override
     public synchronized String readLine() throws IOException {
-        return bufferedReader.readLine();
+        // 后面可能有没写完整的内容，不能读取
+        if (readSize >= writtenSize) {
+            return null;
+        }
+        if (bufferedReader == null) {
+            inputStream.getChannel().position(readSize);
+            bufferedReader = newReader(inputStream);
+        }
+        String line;
+        try {
+            line = bufferedReader.readLine();
+        } catch (Throwable t) {
+            // 这一行可能已经读取了一部分，下次需要从行首重新读取，否则会丢失这一部分
+            bufferedReader = null;
+            throw t;
+        }
+        if (line != null) {
+            readSize += Utf8.encodedLength(line) + 1L;
+        }
+        return line;
     }
 
     @Override
     public void readAllLines(Consumer<String> consumer) throws IOException {
         // 可能耗时较长，不能阻塞写入，因此只读取开始时已经完整写入的部分
-        long size = writtenSize();
+        long size = getWrittenSize();
         try (BufferedReader reader = newReader(ByteStreams.limit(new FileInputStream(file), size))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -85,8 +124,8 @@ public class LocalDiskFsService implements FsService {
         }
     }
 
-    private synchronized long writtenSize() throws IOException {
-        return writer.getFilePointer();
+    private synchronized long getWrittenSize() {
+        return writtenSize;
     }
 
     /**
@@ -110,8 +149,8 @@ public class LocalDiskFsService implements FsService {
         });
 
         CommonUtils.executeIgnoreException(() -> {
-            if (bufferedReader != null) {
-                bufferedReader.close();
+            if (inputStream != null) {
+                inputStream.close();
             }
         });
 

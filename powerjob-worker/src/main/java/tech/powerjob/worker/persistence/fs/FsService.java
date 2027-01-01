@@ -15,7 +15,7 @@ public interface FsService extends Closeable {
     void writeLine(String content) throws IOException;
 
     /**
-     * 接着上次的位置，读取下一行
+     * 接着上次的位置，读取下一行。读取失败后可以再次调用，仍然读取同一行
      */
     String readLine() throws IOException;
 

@@ -48,6 +48,10 @@ public class SystemInstanceResult {
      */
     public static final String TASK_INIT_FAILED = "create root task failed";
     /**
+     * 子任务过多时，一部分保存在文件里，但已经无法读取
+     */
+    public static final String SUB_TASKS_LOST = "%d sub tasks were not executed, because they can't be read from the file: %s";
+    /**
      * 未知错误
      */
     public static final String UNKNOWN_BUG = "unknown bug";

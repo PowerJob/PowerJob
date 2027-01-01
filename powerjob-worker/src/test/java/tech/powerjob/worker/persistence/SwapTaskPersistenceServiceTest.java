@@ -1,5 +1,6 @@
 package tech.powerjob.worker.persistence;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,17 +14,22 @@ import tech.powerjob.worker.common.constants.TaskStatus;
 import tech.powerjob.worker.core.processor.TaskResult;
 import tech.powerjob.worker.persistence.fs.FsService;
 import tech.powerjob.worker.persistence.fs.impl.ExternalTaskFileSystemPersistenceService;
+import tech.powerjob.worker.persistence.fs.impl.LocalDiskFsService;
 import tech.powerjob.worker.pojo.model.InstanceInfo;
 
+import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -74,14 +80,15 @@ class SwapTaskPersistenceServiceTest {
     @Test
     void resultsStayInTheDatabaseWhileTheDiskIsFull() throws Exception {
         map(0, 500);
-        FullDisk disk = fillDisk();
+        FaultyFile disk = replaceFile("resultFsService");
+        disk.writeFailure = new IOException("No space left on device");
 
         // The others are still in the file, because there is no room for them in the database.
         assertEquals(250, executeSavedTasks());
-        await(() -> disk.failedWrites.get() >= 2);
+        await(() -> disk.failures.get() >= 2);
         assertResultsAreComplete(250);
 
-        disk.full = false;
+        disk.writeFailure = null;
         executeAll();
         assertResultsAreComplete(500);
     }
@@ -415,6 +422,237 @@ class SwapTaskPersistenceServiceTest {
     }
 
     /**
+     * The thread which moves the sub tasks has no replacement. If it exited, the ones in the file would never be executed.
+     */
+    @Test
+    void pendingFileIsReadAgainAfterAFailure() throws Exception {
+        assertPendingFileIsReadAgainAfter(new IOException("Input/output error"));
+    }
+
+    @Test
+    void pendingFileIsReadAgainAfterAnError() throws Exception {
+        assertPendingFileIsReadAgainAfter(new Error("expected"));
+    }
+
+    private void assertPendingFileIsReadAgainAfter(Throwable failure) throws Exception {
+        map(0, 500);
+        FaultyFile file = replaceFile("pendingFsService");
+        file.readFailure = failure;
+
+        executeSavedTasks();
+        await(() -> file.failures.get() >= 2);
+        assertEquals(500, countAll());
+
+        file.readFailure = null;
+        executeAll();
+        assertResultsAreComplete(500);
+        assertFalse(service.getLossReason().isPresent());
+    }
+
+    @Test
+    void resultsAreWrittenAgainAfterAnError() throws Exception {
+        map(0, 500);
+        FaultyFile file = replaceFile("resultFsService");
+        file.writeFailure = new Error("expected");
+
+        executeSavedTasks();
+        await(() -> file.failures.get() >= 2);
+
+        file.writeFailure = null;
+        executeAll();
+        assertResultsAreComplete(500);
+    }
+
+    @Test
+    void subTasksAreMovedAfterAnErrorWhileFinishedOnesAreQueried() {
+        assertSubTasksAreMovedAfterAnError(database.whileQuerying);
+    }
+
+    @Test
+    void subTasksAreMovedAfterAnErrorWhileFinishedOnesAreDeleted() {
+        assertSubTasksAreMovedAfterAnError(database.whileDeletingByIds);
+    }
+
+    @Test
+    void subTasksAreMovedAfterAnErrorWhileTheyAreSaved() {
+        assertSubTasksAreMovedAfterAnError(database.whileSaving);
+    }
+
+    @Test
+    void subTasksAreMovedAfterAnErrorWhileExistingOnesAreQueried() {
+        assertSubTasksAreMovedAfterAnError(database.whileQueryingByCondition, () -> database.writable = false, () -> database.writable = true);
+    }
+
+    private void assertSubTasksAreMovedAfterAnError(AtomicReference<Runnable> action) {
+        assertSubTasksAreMovedAfterAnError(action, () -> { }, () -> { });
+    }
+
+    private void assertSubTasksAreMovedAfterAnError(AtomicReference<Runnable> action, Runnable before, Runnable after) {
+        map(0, 500);
+        // Nothing is moved yet, and this thread must not run into the error.
+        List<TaskDO> savedTasks = tasks(INSTANCE_ID, 250);
+        before.run();
+        AtomicBoolean thrown = new AtomicBoolean();
+        action.set(() -> {
+            assertEquals("PJ-YuGong-" + INSTANCE_ID, Thread.currentThread().getName());
+            thrown.set(true);
+            throw new Error("expected");
+        });
+        savedTasks.forEach(this::finish);
+        await(thrown::get);
+        after.run();
+
+        executeAll();
+        assertResultsAreComplete(500);
+    }
+
+    /**
+     * Otherwise all further sub tasks would be written to the file, but never be moved.
+     */
+    @Test
+    void threadIsCreatedLaterIfThisFailsAtFirst() throws Exception {
+        map(0, 250);
+        CompletableFuture<Boolean> saved = new CompletableFuture<>();
+        AtomicBoolean thrown = new AtomicBoolean();
+        // A new thread asks its creator for the class loader.
+        Thread creator = new Thread(() -> {
+            try {
+                saved.complete(service.batchSave(tasks(INSTANCE_ID, 300).subList(250, 300)));
+            } catch (Throwable t) {
+                saved.completeExceptionally(t);
+            }
+        }) {
+            @Override
+            public ClassLoader getContextClassLoader() {
+                if (thrown.compareAndSet(false, true)) {
+                    throw new Error("unable to create new native thread");
+                }
+                return super.getContextClassLoader();
+            }
+        };
+        creator.start();
+        creator.join(5000);
+        assertTrue(thrown.get());
+        assertTrue(saved.isCompletedExceptionally());
+
+        map(250, 500);
+        executeAll();
+        assertResultsAreComplete(500);
+    }
+
+    @Test
+    void subTasksAreLostIfTheirFileCannotBeReadForTenMinutes() throws Exception {
+        map(0, 500);
+        FaultyFile file = replaceFile("pendingFsService");
+        file.readFailure = new IOException("Input/output error");
+        executeSavedTasks();
+        await(() -> file.failures.get() >= 2);
+        assertFalse(service.getLossReason().isPresent());
+
+        tenMinutesLater();
+
+        await(() -> service.getLossReason().isPresent());
+        assertEquals("250 sub tasks were not executed, because they can't be read from the file: java.io.IOException: Input/output error", service.getLossReason().get());
+        assertEquals(250, count(TaskStatus.WAITING_DISPATCH));
+    }
+
+    /**
+     * Whenever the file can be read, the ten minutes start again.
+     */
+    @Test
+    void failuresAreForgottenAsSoonAsTheFileCanBeRead() throws Exception {
+        map(0, 500);
+        FaultyFile file = replaceFile("pendingFsService");
+        IOException failure = new IOException("Input/output error");
+        file.readFailure = failure;
+        executeSavedTasks();
+        await(() -> file.failures.get() >= 2);
+        Field since = field(SwapTaskPersistenceService.class, "lastExternalPendingEmptyTime");
+        long start = System.currentTimeMillis() - 500_000;
+        since.set(service, start);
+
+        // Only one batch can be read, then it fails again.
+        file.afterReading.set(() -> file.readFailure = failure);
+        file.readFailure = null;
+        await(() -> file.afterReading.get() == null);
+        int failures = file.failures.get();
+        await(() -> file.failures.get() >= failures + 2);
+
+        assertEquals(50, database.countTasks(INSTANCE_ID, TaskStatus.WAITING_DISPATCH));
+        assertTrue((long) since.get(service) > start + 400_000);
+    }
+
+    /**
+     * For example if somebody has damaged the file. There is no point in trying again.
+     */
+    @Test
+    void subTasksAreLostIfTheirFileIsDamaged() throws Exception {
+        map(0, 300);
+        overwritePendingFile();
+
+        executeSavedTasks();
+
+        await(() -> service.getLossReason().isPresent());
+        assertEquals("50 sub tasks were not executed, because they can't be read from the file: the file is damaged", service.getLossReason().get());
+    }
+
+    /**
+     * All of them are submitted once more, to a new file.
+     */
+    @Test
+    void lostSubTasksDoNotMatterIfTheyAreDiscarded() throws Exception {
+        map(0, 300);
+        overwritePendingFile();
+        executeSavedTasks();
+        await(() -> service.getLossReason().isPresent());
+
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis() + 1);
+
+        assertFalse(service.getLossReason().isPresent());
+        mapAgain(500);
+        executeAll();
+        assertOnlyNewResults(500);
+    }
+
+    /**
+     * Otherwise they would be taken for lost, because the new file is empty.
+     */
+    @Test
+    void subTasksAreNotCountedIfTheyAreDiscardedWhileTheyAreWritten() throws Exception {
+        map(0, 300);
+        Thread tracker = new Thread(() -> service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis() + 1));
+        replaceFile("pendingFsService").afterWriting.set(() -> {
+            tracker.start();
+            waitFor(() -> !tracker.isAlive(), 300);
+        });
+
+        map(300, 350);
+
+        tracker.join(5000);
+        assertEquals(0, countAll());
+    }
+
+    /**
+     * The batch waits until the files have been emptied. It must not be added to the new one, because nobody would delete it.
+     */
+    @Test
+    void subTasksAreNotSavedIfTheyAreDiscardedBeforeTheyAreWritten() throws Exception {
+        map(0, 300);
+        CompletableFuture<Boolean> saved = new CompletableFuture<>();
+        Thread processor = new Thread(() -> saved.complete(service.batchSave(tasks(INSTANCE_ID, 350).subList(300, 350))));
+        // The database still seems to be full at this moment.
+        replaceFile("pendingFsService").whileClosing.set(() -> {
+            processor.start();
+            waitFor(() -> processor.getState() == Thread.State.BLOCKED, 5000);
+        });
+
+        service.deleteSubTasks(ROOT_TASK, Collections.emptySet(), System.currentTimeMillis() + 1);
+
+        assertFalse(saved.get(5, TimeUnit.SECONDS));
+        assertEquals(0, countAll());
+    }
+
+    /**
      * @param scheduleInterval 300 ms are enough to do something before the first sub tasks are moved
      */
     private SwapTaskPersistenceService newService(long scheduleInterval) {
@@ -505,14 +743,27 @@ class SwapTaskPersistenceServiceTest {
     }
 
     /**
-     * From now on, results can't be written to the file.
+     * From now on, the test decides whether one of the two files can be read or written.
      */
-    private FullDisk fillDisk() throws Exception {
+    private FaultyFile replaceFile(String name) throws Exception {
         Object files = field(SwapTaskPersistenceService.class, "externalTaskPersistenceService").get(service);
-        Field file = field(ExternalTaskFileSystemPersistenceService.class, "resultFsService");
-        FullDisk disk = new FullDisk((FsService) file.get(files));
-        file.set(files, disk);
-        return disk;
+        Field file = field(ExternalTaskFileSystemPersistenceService.class, name);
+        FaultyFile faultyFile = new FaultyFile((FsService) file.get(files));
+        file.set(files, faultyFile);
+        return faultyFile;
+    }
+
+    private void overwritePendingFile() throws Exception {
+        Object files = field(SwapTaskPersistenceService.class, "externalTaskPersistenceService").get(service);
+        Object pending = field(ExternalTaskFileSystemPersistenceService.class, "pendingFsService").get(files);
+        try (RandomAccessFile file = new RandomAccessFile((File) field(LocalDiskFsService.class, "file").get(pending), "rw")) {
+            file.seek(1000);
+            file.write(new byte[1000]);
+        }
+    }
+
+    private void tenMinutesLater() throws Exception {
+        field(SwapTaskPersistenceService.class, "lastExternalPendingEmptyTime").set(service, System.currentTimeMillis() - 600_001);
     }
 
     private static Field field(Class<?> owner, String name) throws Exception {
@@ -550,28 +801,40 @@ class SwapTaskPersistenceServiceTest {
         });
     }
 
-    private static class FullDisk implements FsService {
+    private static class FaultyFile implements FsService {
 
         private final FsService file;
-        private final AtomicInteger failedWrites = new AtomicInteger();
-        private volatile boolean full = true;
+        private final AtomicInteger failures = new AtomicInteger();
+        private final AtomicReference<Runnable> afterWriting = new AtomicReference<>();
+        private final AtomicReference<Runnable> afterReading = new AtomicReference<>();
+        private final AtomicReference<Runnable> whileClosing = new AtomicReference<>();
+        private volatile Throwable readFailure;
+        private volatile Throwable writeFailure;
 
-        private FullDisk(FsService file) {
+        private FaultyFile(FsService file) {
             this.file = file;
+        }
+
+        private void failIfNecessary(Throwable failure) {
+            if (failure != null) {
+                failures.incrementAndGet();
+                ExceptionUtils.rethrow(failure);
+            }
         }
 
         @Override
         public void writeLine(String content) throws IOException {
-            if (full) {
-                failedWrites.incrementAndGet();
-                throw new IOException("No space left on device");
-            }
+            failIfNecessary(writeFailure);
             file.writeLine(content);
+            Optional.ofNullable(afterWriting.getAndSet(null)).ifPresent(Runnable::run);
         }
 
         @Override
         public String readLine() throws IOException {
-            return file.readLine();
+            failIfNecessary(readFailure);
+            String line = file.readLine();
+            Optional.ofNullable(afterReading.getAndSet(null)).ifPresent(Runnable::run);
+            return line;
         }
 
         @Override
@@ -581,6 +844,7 @@ class SwapTaskPersistenceServiceTest {
 
         @Override
         public void close() throws IOException {
+            Optional.ofNullable(whileClosing.getAndSet(null)).ifPresent(Runnable::run);
             file.close();
         }
     }
