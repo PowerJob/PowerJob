@@ -258,7 +258,15 @@ public class CommonTaskTracker extends HeavyTaskTracker {
                 result = SystemInstanceResult.INSTANCE_EXECUTE_TIMEOUT;
             }
 
-            // 4. 执行完毕，报告服务器
+            // 4. 检查是否有子任务丢失，它们永远不会执行，不需要再等其他子任务
+            Optional<String> lossReason = taskPersistenceService.getLossReason();
+            if (lossReason.isPresent()) {
+                finished.set(true);
+                success = false;
+                result = lossReason.get();
+            }
+
+            // 5. 执行完毕，报告服务器
             if (finished.get()) {
                 // 检查期间已经被销毁（比如用户停止），不需要上报
                 if (destroyFlag.get()) {
@@ -272,11 +280,11 @@ public class CommonTaskTracker extends HeavyTaskTracker {
                 return;
             }
 
-            // 5. 未完成，上报状态
+            // 6. 未完成，上报状态
             req.setInstanceStatus(InstanceStatus.RUNNING.getV());
             TransportUtils.ttReportInstanceStatus(req, workerRuntime.getServerDiscoveryService().getCurrentServerAddress(), workerRuntime.getTransporter());
 
-            // 6.1 定期检查 -> 重试派发后未确认的任务
+            // 7.1 定期检查 -> 重试派发后未确认的任务
             long currentMS = System.currentTimeMillis();
             if (holder.workerUnreceivedNum != 0) {
                 taskPersistenceService.getTaskByStatus(instanceId, TaskStatus.DISPATCH_SUCCESS_WORKER_UNCHECK, 100).forEach(uncheckTask -> {
@@ -302,7 +310,7 @@ public class CommonTaskTracker extends HeavyTaskTracker {
                 });
             }
 
-            // 6.2 定期检查 -> 重新执行被派发到宕机ProcessorTracker上的任务
+            // 7.2 定期检查 -> 重新执行被派发到宕机ProcessorTracker上的任务
             List<String> disconnectedPTs = ptStatusHolder.getAllDisconnectedProcessorTrackers();
             if (!disconnectedPTs.isEmpty()) {
                 // 广播任务节点丢失后若直接移除 IP 重试，后续会派发到其他节点，导致重复执行，因此此处不能重试 https://github.com/PowerJob/PowerJob/issues/1003

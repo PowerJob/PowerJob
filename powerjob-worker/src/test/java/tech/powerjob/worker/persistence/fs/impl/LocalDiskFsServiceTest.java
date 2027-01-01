@@ -6,9 +6,8 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import tech.powerjob.worker.common.utils.PowerFileUtils;
 
-import java.io.FileNotFoundException;
-import java.io.IOException;
-import java.io.UncheckedIOException;
+import java.io.*;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,6 +20,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -100,6 +101,90 @@ class LocalDiskFsServiceTest {
 
             assertEquals(Collections.singletonList("first"), lines);
         }
+    }
+
+    /**
+     * It is longer than the buffer, so a part of it has already been read when the failure occurs.
+     */
+    @Test
+    void wholeLineIsReadAgainAfterAFailure() throws Exception {
+        String longLine = String.join("", Collections.nCopies(5000, "第二行"));
+        try (LocalDiskFsService file = new LocalDiskFsService("read-again")) {
+            for (String line : Arrays.asList("第一行", longLine, "第三行")) {
+                file.writeLine(line);
+            }
+            AtomicInteger reads = new AtomicInteger();
+            InputStream input = new FilterInputStream(new FileInputStream((File) field("file").get(file))) {
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    if (reads.incrementAndGet() == 5) {
+                        throw new IOException("Input/output error");
+                    }
+                    return super.read(b, off, len);
+                }
+            };
+            field("bufferedReader").set(file, new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)));
+
+            assertEquals("第一行", file.readLine());
+            assertThrows(IOException.class, file::readLine);
+
+            assertEquals(longLine, file.readLine());
+            assertEquals("第三行", file.readLine());
+            assertNull(file.readLine());
+        }
+    }
+
+    /**
+     * For example if the disk can't be written at all for a while. Neither this part nor the next line may be damaged by it.
+     */
+    @Test
+    void incompleteLineIsRemovedLaterIfThisFailsAtFirst() throws Exception {
+        try (LocalDiskFsService file = new LocalDiskFsService("remove-later")) {
+            file.writeLine("first");
+            file.writeLine("second");
+            File path = (File) field("file").get(file);
+            ((Closeable) field("writer").get(file)).close();
+            AtomicBoolean broken = new AtomicBoolean(true);
+            RandomAccessFile writer = new RandomAccessFile(path, "rw") {
+                @Override
+                public void write(byte[] b) throws IOException {
+                    super.write(b, 0, broken.get() ? b.length / 2 : b.length);
+                    failIfBroken();
+                }
+
+                @Override
+                public void setLength(long newLength) throws IOException {
+                    failIfBroken();
+                    super.setLength(newLength);
+                }
+
+                private void failIfBroken() throws IOException {
+                    if (broken.get()) {
+                        throw new IOException("Input/output error");
+                    }
+                }
+            };
+            writer.seek(path.length());
+            field("writer").set(file, writer);
+
+            assertThrows(IOException.class, () -> file.writeLine("this can't be written"));
+            // The reader fetches as much as possible in advance.
+            assertEquals("first", file.readLine());
+            assertEquals("second", file.readLine());
+            assertNull(file.readLine());
+
+            broken.set(false);
+            file.writeLine("short");
+
+            assertEquals("short", file.readLine());
+            assertEquals("first\nsecond\nshort\n".length(), path.length());
+        }
+    }
+
+    private static Field field(String name) throws Exception {
+        Field field = LocalDiskFsService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     private static Path find(String keyword) throws IOException {

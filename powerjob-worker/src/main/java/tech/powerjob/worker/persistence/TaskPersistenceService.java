@@ -74,4 +74,13 @@ public interface TaskPersistenceService {
      * 某个任务提交的子任务是否还在
      */
     boolean hasSubTasks(TaskDO parentTask);
+
+    /**
+     * 任务是否已经丢失，无法再执行。此时实例只能失败
+     *
+     * @return 丢失的数量和原因，没有丢失时为空
+     */
+    default Optional<String> getLossReason() {
+        return Optional.empty();
+    }
 }
