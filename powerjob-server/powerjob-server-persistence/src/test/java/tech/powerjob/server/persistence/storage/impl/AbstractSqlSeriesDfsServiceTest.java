@@ -2,6 +2,7 @@ package tech.powerjob.server.persistence.storage.impl;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.time.DateUtils;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -19,6 +20,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.util.Date;
+import java.util.Locale;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -75,6 +77,30 @@ abstract class AbstractSqlSeriesDfsServiceTest extends AbstractDfsServiceTest {
         assertFalse(exists(expired), "expired file of the given bucket should be deleted");
         assertTrue(exists(recent), "file within the retention period should be kept");
         assertTrue(exists(expiredInOtherBucket), "file of another bucket should be kept");
+    }
+
+    /**
+     * 泰语环境使用佛历，年份多 543 年
+     */
+    @Test
+    void cleanExpiredFilesDoesNotDependOnLocale() throws Exception {
+        FileLocation expired = store(Constants.LOG_BUCKET, "expired", 8);
+        FileLocation recent = store(Constants.LOG_BUCKET, "recent", 6);
+
+        Locale originalLocale = Locale.getDefault();
+        Locale originalDisplayLocale = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale originalFormatLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.forLanguageTag("th-TH"));
+        try {
+            fetchService().get().cleanExpiredFiles(Constants.LOG_BUCKET, 7);
+        } finally {
+            Locale.setDefault(originalLocale);
+            Locale.setDefault(Locale.Category.DISPLAY, originalDisplayLocale);
+            Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale);
+        }
+
+        assertFalse(exists(expired));
+        assertTrue(exists(recent));
     }
 
     private FileLocation store(String bucket, String name, int daysAgo) throws Exception {

@@ -11,13 +11,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.commons.lang3.time.DateFormatUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.core.env.Environment;
+import tech.powerjob.common.OmsConstant;
 import tech.powerjob.common.enums.SwitchableStatus;
 import tech.powerjob.common.serialize.JsonUtils;
-import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.server.common.spring.condition.PropertyAndOneBeanCondition;
 import tech.powerjob.server.extension.dfs.*;
 import tech.powerjob.server.persistence.storage.AbstractDFsService;
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.sql.*;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -293,7 +295,8 @@ public class PostgresqlSeriesDfsService extends AbstractDFsService {
 
         String dSQLPrefix = fullSQL(DELETE_SQL);
         final long targetTs = DateUtils.addDays(new Date(System.currentTimeMillis()), -days).getTime();
-        final String targetDeleteTime = CommonUtils.formatTime(targetTs);
+        // 不能使用默认语言环境：泰语环境使用佛历，年份多 543 年，会删除全部文件
+        final String targetDeleteTime = DateFormatUtils.format(targetTs, OmsConstant.TIME_PATTERN, Locale.ROOT);
         log.info("[PostgresqlSeriesDfsService] start to cleanExpiredFiles, targetDeleteTime: {}", targetDeleteTime);
         String fSQL = dSQLPrefix.concat(String.format(" where bucket='%s' AND gmt_modified < '%s'", bucket, targetDeleteTime));
         log.info("[PostgresqlSeriesDfsService] cleanExpiredFiles SQL: {}", fSQL);

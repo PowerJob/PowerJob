@@ -40,6 +40,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Future;
@@ -193,7 +194,7 @@ public class InstanceLogService {
     @DesignateServer
     public String fetchDownloadUrl(Long appId, Long instanceId) {
         String path = Optional.ofNullable(servletContextPath).orElse(StringUtils.EMPTY);
-        String url = String.format(DOWNLOAD_URL_PATTERN, NetUtils.getLocalHost(), port, path, instanceId);
+        String url = String.format(Locale.ROOT, DOWNLOAD_URL_PATTERN, NetUtils.getLocalHost(), port, path, instanceId);
         log.info("[InstanceLog-{}] downloadURL for appId[{}]: {}", instanceId, appId, url);
         return url;
     }

@@ -39,6 +39,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -458,6 +459,20 @@ class ParentTaskFailureTest {
         report("0.0", TaskStatus.WORKER_PROCESS_SUCCESS, "");
         assertEquals(Collections.singletonList("0-r1"), dispatchWaitingTasks());
         assertEquals(1, database.countTasks(INSTANCE_ID));
+    }
+
+    /**
+     * Some locales have their own digits, which must not get into the SQL
+     */
+    @Test
+    void subTasksAreDiscardedInEveryLocale() {
+        Locale originalLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("hi-IN-u-nu-deva"));
+        try {
+            subTasksOfRunningSubTasksAreKeptUntilTheseHaveEnded();
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, originalLocale);
+        }
     }
 
     /**
