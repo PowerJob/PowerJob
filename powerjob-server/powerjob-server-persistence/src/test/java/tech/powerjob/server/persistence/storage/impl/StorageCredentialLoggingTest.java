@@ -3,8 +3,11 @@ package tech.powerjob.server.persistence.storage.impl;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.support.StaticApplicationContext;
+import org.springframework.mock.env.MockEnvironment;
 
 import java.util.stream.Collectors;
 
@@ -43,6 +46,29 @@ class StorageCredentialLoggingTest {
                 () -> new MySqlSeriesDfsService().initDatabase(new MySqlSeriesDfsService.MySQLProperty()
                         .setDriver("synthetic.invalid.Driver").setUrl("jdbc:synthetic://localhost/test?password=" + CANARY)
                         .setUsername(CANARY).setPassword(CANARY))));
+    }
+
+    @Test
+    void mongoInvalidUriFailureDoesNotDiscloseCredentials() {
+        // 密码里的 / 没有编码时，驱动会把密码当成端口写进异常信息
+        assertNoCredential(GridFsService.class, () -> {
+            Exception e = assertThrows(IllegalArgumentException.class,
+                    () -> new GridFsService().initMongo("mongodb://synthetic:" + CANARY + "/x@127.0.0.1:1/test"));
+            assertFalse(ExceptionUtils.getStackTrace(e).contains(CANARY), "Exception must not disclose credential canaries");
+        });
+    }
+
+    @Test
+    void postgresqlInitializationDoesNotLogCredentials() {
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("oms.storage.dfs.postgresql_series.driver", "org.h2.Driver")
+                .withProperty("oms.storage.dfs.postgresql_series.url", "jdbc:h2:mem:postgresql_credential;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE")
+                .withProperty("oms.storage.dfs.postgresql_series.username", "synthetic")
+                .withProperty("oms.storage.dfs.postgresql_series.password", CANARY)
+                .withProperty("oms.storage.dfs.postgresql_series.auto_create_table", "true");
+        StaticApplicationContext context = new StaticApplicationContext();
+        context.setEnvironment(environment);
+        assertNoCredential(PostgresqlSeriesDfsService.class, () -> new PostgresqlSeriesDfsService().setApplicationContext(context));
     }
 
     private static void assertNoCredential(Class<?> type, CheckedAction action) {
