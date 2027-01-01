@@ -326,7 +326,7 @@ public class PostgresqlSeriesDfsService extends AbstractDFsService {
 
     void initDatabase(PostgresqlProperty property) {
 
-        log.info("[PostgresqlSeriesDfsService] init datasource by config: {}", property);
+        log.info("[PostgresqlSeriesDfsService] initializing datasource");
 
         HikariConfig config = new HikariConfig();
 

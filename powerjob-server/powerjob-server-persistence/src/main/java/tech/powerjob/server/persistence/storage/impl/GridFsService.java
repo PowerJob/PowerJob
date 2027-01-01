@@ -137,7 +137,7 @@ public class GridFsService extends AbstractDFsService {
             return;
         }
 
-        ConnectionString connectionString = new ConnectionString(uri);
+        ConnectionString connectionString = parseConnectionString(uri);
         mongoClient = MongoClients.create(connectionString);
 
         if (StringUtils.isEmpty(connectionString.getDatabase())) {
@@ -147,6 +147,15 @@ public class GridFsService extends AbstractDFsService {
         db = mongoClient.getDatabase(Optional.ofNullable(connectionString.getDatabase()).orElse("powerjob"));
 
         log.info("[GridFsService] initialize MongoDB and GridFS successfully, will use mongodb GridFs as storage layer.");
+    }
+
+    private static ConnectionString parseConnectionString(String uri) {
+        try {
+            return new ConnectionString(uri);
+        } catch (IllegalArgumentException ignore) {
+            // 驱动的异常信息可能包含 uri 里的密码，不能写进日志，也不能作为 cause 抛出
+            throw new IllegalArgumentException("invalid MongoDB uri, please check 'oms.storage.dfs.mongodb.uri' or 'spring.data.mongodb.uri'. A common cause is that special characters in the username or password are not percent-encoded");
+        }
     }
 
     @Override
