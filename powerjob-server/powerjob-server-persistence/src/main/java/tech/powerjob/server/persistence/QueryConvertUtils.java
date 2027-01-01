@@ -39,15 +39,9 @@ public class QueryConvertUtils {
                     if (fieldValue == null) {
                         continue;
                     }
-                    if (fieldName.endsWith(PowerQuery.EQUAL)) {
-                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.EQUAL);
-                        predicates.add(cb.equal(root.get(colName), fieldValue));
-                    } else if (fieldName.endsWith(PowerQuery.NOT_EQUAL)) {
+                    if (fieldName.endsWith(PowerQuery.NOT_EQUAL)) {
                         String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.NOT_EQUAL);
                         predicates.add(cb.notEqual(root.get(colName), fieldValue));
-                    } else if (fieldName.endsWith(PowerQuery.LIKE)) {
-                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.LIKE);
-                        predicates.add(cb.like(root.get(colName), convertLikeParams(fieldValue)));
                     } else if (fieldName.endsWith(PowerQuery.NOT_LIKE)) {
                         String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.NOT_LIKE);
                         predicates.add(cb.notLike(root.get(colName), convertLikeParams(fieldValue)));
@@ -63,9 +57,6 @@ public class QueryConvertUtils {
                     } else if (fieldName.endsWith(PowerQuery.GREATER_THAN_EQUAL)) {
                         String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.GREATER_THAN_EQUAL);
                         predicates.add(cb.greaterThanOrEqualTo(root.get(colName), (Comparable)fieldValue));
-                    } else if (fieldName.endsWith(PowerQuery.IN)) {
-                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.IN);
-                        predicates.add(root.get(colName).in(convertInParams(fieldValue)));
                     } else if (fieldName.endsWith(PowerQuery.NOT_IN)) {
                         String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.NOT_IN);
                         predicates.add(cb.not(root.get(colName).in(convertInParams(fieldValue))));
@@ -75,6 +66,16 @@ public class QueryConvertUtils {
                     } else if (fieldName.endsWith(PowerQuery.IS_NOT_NULL)) {
                         String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.IS_NOT_NULL);
                         predicates.add(cb.isNotNull(root.get(colName)));
+                    } else if (fieldName.endsWith(PowerQuery.EQUAL)) {
+                        // Eq、Like、In 也是 NotEq、LtEq、GtEq、NotLike、NotIn 的结尾，必须放在它们之后判断
+                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.EQUAL);
+                        predicates.add(cb.equal(root.get(colName), fieldValue));
+                    } else if (fieldName.endsWith(PowerQuery.LIKE)) {
+                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.LIKE);
+                        predicates.add(cb.like(root.get(colName), convertLikeParams(fieldValue)));
+                    } else if (fieldName.endsWith(PowerQuery.IN)) {
+                        String colName = StringUtils.substringBeforeLast(fieldName, PowerQuery.IN);
+                        predicates.add(root.get(colName).in(convertInParams(fieldValue)));
                     }
                 }
             } catch (Exception e) {
