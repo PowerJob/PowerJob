@@ -6,7 +6,9 @@ import com.dingtalk.api.request.OapiGettokenRequest;
 import com.dingtalk.api.request.OapiMessageCorpconversationAsyncsendV2Request;
 import com.dingtalk.api.request.OapiUserGetByMobileRequest;
 import com.dingtalk.api.response.OapiGettokenResponse;
+import com.dingtalk.api.response.OapiMessageCorpconversationAsyncsendV2Response;
 import com.dingtalk.api.response.OapiUserGetByMobileResponse;
+import com.taobao.api.internal.util.TaobaoLogger;
 import tech.powerjob.common.exception.PowerJobException;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -45,6 +47,10 @@ public class DingTalkUtils implements Closeable {
     private static final String SEND_URL = "https://oapi.dingtalk.com/topapi/message/corpconversation/asyncsend_v2";
     private static final String GET_USER_ID_URL = "https://oapi.dingtalk.com/user/get_by_mobile";
 
+    static {
+        // SDK 会把失败请求的全部参数写进日志，包括 appSecret 和 accessToken，失败原因由 PowerJob 自己记录
+        TaobaoLogger.setNeedEnableLogger(false);
+    }
 
     public DingTalkUtils(String appKey, String appSecret) {
         this(new DefaultDingTalkClient(GET_TOKEN_URL), appKey, appSecret);
@@ -90,7 +96,7 @@ public class DingTalkUtils implements Closeable {
                 accessToken = rsp.getAccessToken();
                 return true;
             }else {
-                log.warn("[DingTalkUtils] flush accessToken failed with req({}),code={},msg={}.", req.getTextParams(), rsp.getErrcode(), rsp.getErrmsg());
+                log.warn("[DingTalkUtils] flush accessToken failed with appKey={},code={},msg={}.", appKey, rsp.getErrcode(), rsp.getErrmsg());
             }
         } catch (Throwable e) {
             log.warn("[DingTalkUtils] flush accessToken failed.", e);
@@ -106,7 +112,7 @@ public class DingTalkUtils implements Closeable {
         if (execute.isSuccess()) {
             return execute.getUserid();
         }
-        log.info("[DingTalkUtils] fetch userId by mobile({}) failed,reason is {}.", mobile, execute.getErrmsg());
+        log.info("[DingTalkUtils] fetch userId by mobile({}) failed,code={},reason is {}.", mobile, execute.getErrcode(), execute.getErrmsg());
         throw new PowerJobException("fetch userId by phone number failed, reason is " + execute.getErrmsg());
     }
 
@@ -131,7 +137,10 @@ public class DingTalkUtils implements Closeable {
         msg.getMarkdown().setText(mdBuilder.toString());
         request.setMsg(msg);
 
-        sendMsgClient.execute(request, accessToken);
+        OapiMessageCorpconversationAsyncsendV2Response rsp = sendMsgClient.execute(request, accessToken);
+        if (!rsp.isSuccess()) {
+            log.error("[DingTalkUtils] send message failed with agentId={},code={},msg={}.", agentId, rsp.getErrcode(), rsp.getErrmsg());
+        }
     }
 
     @Override
