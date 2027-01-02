@@ -152,6 +152,8 @@ public class ProcessorTracker {
         newTask.setInstanceId(instanceInfo.getInstanceId());
         newTask.setAddress(taskTrackerAddress);
 
+        // 必须在提交之前获取接收时间。任务可能在提交后立刻执行完，接收时间如果晚于完成时间，TaskTracker 会把执行结果当作过期的请求丢弃，任务实例无法结束
+        long receivedTime = System.currentTimeMillis();
         HeavyProcessorRunnable heavyProcessorRunnable = new HeavyProcessorRunnable(instanceInfo, taskTrackerAddress, newTask, processorBean, omsLogger, statusReportRetryQueue, workerRuntime);
         try {
             threadPool.submit(heavyProcessorRunnable);
@@ -170,7 +172,7 @@ public class ProcessorTracker {
             reportReq.setSubInstanceId(newTask.getSubInstanceId());
             reportReq.setTaskId(newTask.getTaskId());
             reportReq.setStatus(TaskStatus.WORKER_RECEIVED.getValue());
-            reportReq.setReportTime(System.currentTimeMillis());
+            reportReq.setReportTime(receivedTime);
 
             TransportUtils.ptReportTask(reportReq, taskTrackerAddress, workerRuntime);
 
