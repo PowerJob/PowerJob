@@ -31,6 +31,9 @@ public interface ExternalTaskPersistenceService extends Closeable {
 
     /**
      * 从头读取所有已完成的任务，可以重复调用（reduce 重试时会再次读取）
+     *
+     * @throws com.fasterxml.jackson.core.JsonProcessingException 内容已经损坏，重试也无法恢复
+     * @throws IOException                                        读取失败，重试后可能恢复
      */
-    void readAllFinishedTask(Consumer<TaskDO> consumer);
+    void readAllFinishedTask(Consumer<TaskDO> consumer) throws IOException;
 }

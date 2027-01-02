@@ -8,6 +8,7 @@ import tech.powerjob.common.PowerSerializable;
 import tech.powerjob.common.enums.ExecuteType;
 import tech.powerjob.common.enums.InstanceStatus;
 import tech.powerjob.common.enums.TimeExpressionType;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.model.WorkerAppInfo;
 import tech.powerjob.common.request.ServerScheduleJobReq;
 import tech.powerjob.common.request.TaskTrackerReportInstanceStatusReq;
@@ -69,6 +70,7 @@ class CommonTaskTrackerSwapTest {
         tracker.stopTask();
         System.clearProperty(PowerJobDKey.WORKER_RUNTIME_SWAP_MAX_ACTIVE_TASK_NUM);
         System.clearProperty(PowerJobDKey.WORKER_RUNTIME_SWAP_TASK_SCHEDULE_INTERVAL_MS);
+        System.clearProperty(PowerJobDKey.WORKER_STATUS_CHECK_PERIOD);
     }
 
     @Test
@@ -106,13 +108,38 @@ class CommonTaskTrackerSwapTest {
     }
 
     /**
+     * The results will not come back, so the tracker doesn't wait for the last task.
+     */
+    @Test
+    void instanceFailsIfTheFileHasLostResults() throws Exception {
+        System.setProperty(PowerJobDKey.WORKER_STATUS_CHECK_PERIOD, "1");
+        submitSubTasks(ExecuteType.MAP_REDUCE, 200).forEach(task -> succeed(task.getTaskId()));
+        // From now on, tasks are moved. As soon as these ones are in the database, there is so much room that no more results are written to the file.
+        List<TaskDO> subTasks = tasks(INSTANCE_ID, 250).subList(200, 250);
+        assertTrue(tracker.submitTask(subTasks));
+        await(() -> database.countTasks(INSTANCE_ID, TaskStatus.WAITING_DISPATCH) == 50);
+        emptyFile("resultFsService");
+        long lost = 201 - database.countTasks(INSTANCE_ID, TaskStatus.WORKER_PROCESS_SUCCESS);
+
+        subTasks.forEach(task -> succeed(task.getTaskId()));
+        await(() -> tracker.taskPersistenceService.getLastTask(INSTANCE_ID, INSTANCE_ID).isPresent());
+        assertThrows(PowerJobException.class, () -> tracker.taskPersistenceService.getAllTaskResult(INSTANCE_ID, INSTANCE_ID));
+
+        assertEquals(new SimpleEntry<>(InstanceStatus.FAILED, lost + " results of sub tasks were not reduced, because they can't be read from the file: the file has no more content"), getResult());
+    }
+
+    private void emptyFile(String name) throws Exception {
+        Object files = read(tracker.taskPersistenceService, "externalTaskPersistenceService");
+        try (RandomAccessFile file = new RandomAccessFile((File) read(read(files, name), "file"), "rw")) {
+            file.setLength(0);
+        }
+    }
+
+    /**
      * Somebody empties the file, all sub tasks in the database are executed, and ten minutes pass.
      */
     private void loseContent(List<TaskDO> subTasks) throws Exception {
-        Object files = read(tracker.taskPersistenceService, "externalTaskPersistenceService");
-        try (RandomAccessFile file = new RandomAccessFile((File) read(read(files, "pendingFsService"), "file"), "rw")) {
-            file.setLength(0);
-        }
+        emptyFile("pendingFsService");
         subTasks.subList(0, 200).forEach(task -> succeed(task.getTaskId()));
         Field emptySince = field(tracker.taskPersistenceService, "lastExternalPendingEmptyTime");
         await(() -> {
