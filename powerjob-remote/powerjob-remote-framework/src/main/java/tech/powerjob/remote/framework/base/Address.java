@@ -5,6 +5,7 @@ import lombok.Setter;
 import lombok.experimental.Accessors;
 
 import java.io.Serializable;
+import java.util.Locale;
 
 /**
  * 地址
@@ -31,7 +32,8 @@ public class Address implements Serializable {
     }
 
     public static String toFullAddress(String host, int port) {
-        return String.format("%s:%d", host, port);
+        // 不能使用默认语言环境：印地语等环境使用自己的数字，拼出的端口无法识别
+        return String.format(Locale.ROOT, "%s:%d", host, port);
     }
 
     @Override
