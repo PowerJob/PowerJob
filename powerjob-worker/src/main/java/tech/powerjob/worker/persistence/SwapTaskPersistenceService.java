@@ -8,6 +8,7 @@ import tech.powerjob.common.PowerJobDKey;
 import tech.powerjob.common.SystemInstanceResult;
 import tech.powerjob.common.enhance.SafeRunnable;
 import tech.powerjob.common.enums.ExecuteType;
+import tech.powerjob.common.exception.PowerJobException;
 import tech.powerjob.common.utils.CollectionUtils;
 import tech.powerjob.common.utils.CommonUtils;
 import tech.powerjob.common.utils.MapUtils;
@@ -82,7 +83,7 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
     private long lastExternalPendingEmptyTime = -1;
     private static final long MAX_EXTERNAL_PENDING_WAIT_TIME = 600000;
     /**
-     * 不为空时，外部存储中的任务已经丢失，实例只能失败
+     * 不为空时，外部存储中的任务或者结果已经丢失，实例只能失败
      */
     private volatile String lossReason;
 
@@ -328,21 +329,52 @@ public class SwapTaskPersistenceService implements TaskPersistenceService {
         List<TaskResult> allTaskResult = Lists.newLinkedList(dbTaskResult);
         // 移出时先写文件再删数据库，因此先查数据库再读文件不会遗漏。但期间移出的任务两边都有，重复移出或执行的任务在文件中有多份，需要去重
         Set<String> taskIds = dbTaskResult.stream().map(TaskResult::getTaskId).collect(Collectors.toSet());
-        externalTaskPersistenceService.readAllFinishedTask(t -> {
-            if (isDiscarded(t.getTaskId()) || !taskIds.add(t.getTaskId())) {
-                return;
-            }
-            TaskResult taskResult = new TaskResult();
-            taskResult.setTaskId(t.getTaskId());
-            taskResult.setSuccess(TaskStatus.WORKER_PROCESS_SUCCESS.getValue() == t.getStatus());
-            taskResult.setResult(t.getResult());
+        // 必须在读文件之前统计。移出时先写文件再计数，因此只要文件完好，读出的数量就不会比它少。两边都包括重复的和已经作废的
+        long writtenNum = externalSucceedRecordNum.sum() + externalFailedRecordNum.sum();
+        LongAdder readNum = new LongAdder();
+        Exception failure = null;
+        try {
+            externalTaskPersistenceService.readAllFinishedTask(t -> {
+                readNum.increment();
+                if (isDiscarded(t.getTaskId()) || !taskIds.add(t.getTaskId())) {
+                    return;
+                }
+                TaskResult taskResult = new TaskResult();
+                taskResult.setTaskId(t.getTaskId());
+                taskResult.setSuccess(TaskStatus.WORKER_PROCESS_SUCCESS.getValue() == t.getStatus());
+                taskResult.setResult(t.getResult());
 
-            allTaskResult.add(taskResult);
-        });
+                allTaskResult.add(taskResult);
+            });
+        } catch (Exception e) {
+            failure = e;
+        }
+        checkResultsAreComplete(writtenNum - readNum.sum(), failure);
 
         return allTaskResult;
 
         // TODO: 后续支持 stream 流式 reduce
+    }
+
+    /**
+     * 结果不全时需要抛出异常，否则 reduce 仍会照常执行，实例显示成功
+     */
+    private void checkResultsAreComplete(long missingNum, Exception failure) {
+        if (missingNum <= 0) {
+            // 需要的结果已经全部读出。之后的是查询数据库以后才移出的，数据库的查询结果中已经有了
+            if (failure != null) {
+                log.warn("[SwapTaskPersistenceService-{}] read finished tasks failed, but all results have been loaded", instanceId, failure);
+            }
+            return;
+        }
+        // 读取失败可能是暂时的，由最终任务重试。文件已经截断或者损坏时，重试也无法恢复
+        boolean canRetry = failure != null && !(failure instanceof JsonProcessingException);
+        String reason = failure == null ? "the file has no more content" : canRetry ? failure.toString() : "the file is damaged";
+        String message = String.format(Locale.ROOT, SystemInstanceResult.SUB_TASK_RESULTS_LOST, missingNum, reason);
+        if (!canRetry) {
+            lossReason = message;
+        }
+        throw new PowerJobException(message, failure);
     }
 
     private class YuGong extends SafeRunnable {

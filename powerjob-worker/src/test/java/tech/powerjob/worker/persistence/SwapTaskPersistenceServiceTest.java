@@ -1,5 +1,6 @@
 package tech.powerjob.worker.persistence;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +22,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -653,6 +656,115 @@ class SwapTaskPersistenceServiceTest {
     }
 
     /**
+     * Before, reduce received the remaining results, and the instance succeeded.
+     */
+    @Test
+    void resultsAreLostIfTheirFileIsTruncated() throws Exception {
+        Path file = executeAllAndGetResultFile();
+        List<String> lines = Files.readAllLines(file);
+
+        Files.write(file, lines.subList(0, 2));
+
+        assertResultsAreLost(countResults(lines.subList(2, lines.size())), "the file has no more content");
+    }
+
+    @Test
+    void resultsAreLostIfTheirFileIsDamaged() throws Exception {
+        Path file = executeAllAndGetResultFile();
+        List<String> lines = Files.readAllLines(file);
+        int lostResults = countResults(lines.subList(2, lines.size()));
+
+        lines.set(2, lines.get(2).replace('{', '\0'));
+        Files.write(file, lines);
+
+        assertResultsAreLost(lostResults, "the file is damaged");
+    }
+
+    /**
+     * The last task is executed again if it may be retried, and then it can succeed.
+     */
+    @Test
+    void resultsCanBeReadAgainAfterAFailure() throws Exception {
+        map(0, 500);
+        executeAll();
+        awaitMovedResults();
+        FaultyFile file = replaceFile("resultFsService");
+        file.readFailure = new IOException("Input/output error");
+
+        PowerJobException e = assertThrows(PowerJobException.class, () -> service.getAllTaskResult(INSTANCE_ID, INSTANCE_ID));
+
+        assertEquals(lostResults(500 - database.countTasks(INSTANCE_ID), "java.io.IOException: Input/output error"), e.getMessage());
+        assertFalse(service.getLossReason().isPresent());
+        file.readFailure = null;
+        assertResultsAreComplete(500);
+    }
+
+    /**
+     * They are not in the part of the file which is read, but they have already been loaded from the database.
+     */
+    @Test
+    void resultsAreNotLostIfTheyAreMovedWhileTheFileIsRead() throws Exception {
+        map(0, 300);
+        FaultyFile file = replaceFile("resultFsService");
+        file.writeFailure = new IOException("No space left on device");
+        executeSavedTasks();
+        file.afterReadingAll.set(() -> {
+            file.writeFailure = null;
+            awaitMovedResults();
+        });
+
+        assertResultsAreComplete(250);
+        assertFalse(service.getLossReason().isPresent());
+    }
+
+    @Test
+    void failureDoesNotMatterIfAllResultsHaveBeenRead() throws Exception {
+        map(0, 500);
+        executeAll();
+        awaitMovedResults();
+        FaultyFile file = replaceFile("resultFsService");
+        file.afterReadingAll.set(() -> ExceptionUtils.rethrow(new IOException("Input/output error")));
+
+        assertResultsAreComplete(500);
+        assertNull(file.afterReadingAll.get());
+    }
+
+    /**
+     * The file contains results of both kinds, because one half of the sub tasks fails.
+     */
+    private Path executeAllAndGetResultFile() throws Exception {
+        map(0, 500);
+        await(() -> {
+            service.getTaskByStatus(INSTANCE_ID, TaskStatus.WAITING_DISPATCH, 1000)
+                    .forEach(task -> finish(task, task.getTaskId().hashCode() % 2 == 0 ? TaskStatus.WORKER_PROCESS_SUCCESS : TaskStatus.WORKER_PROCESS_FAILED));
+            return count(TaskStatus.WAITING_DISPATCH) == 0;
+        });
+        awaitMovedResults();
+        return getFile("resultFsService").toPath();
+    }
+
+    /**
+     * As soon as there is enough room in the database, the remaining results stay there.
+     */
+    private void awaitMovedResults() {
+        await(() -> database.countTasks(INSTANCE_ID) <= MAX_TASKS_IN_DATABASE / 2);
+    }
+
+    private static int countResults(List<String> lines) {
+        return lines.stream().mapToInt(line -> StringUtils.countMatches(line, "\"taskId\"")).sum();
+    }
+
+    private void assertResultsAreLost(long count, String reason) {
+        PowerJobException e = assertThrows(PowerJobException.class, () -> service.getAllTaskResult(INSTANCE_ID, INSTANCE_ID));
+        assertEquals(lostResults(count, reason), e.getMessage());
+        assertEquals(Optional.of(e.getMessage()), service.getLossReason());
+    }
+
+    private static String lostResults(long count, String reason) {
+        return count + " results of sub tasks were not reduced, because they can't be read from the file: " + reason;
+    }
+
+    /**
      * @param scheduleInterval 300 ms are enough to do something before the first sub tasks are moved
      */
     private SwapTaskPersistenceService newService(long scheduleInterval) {
@@ -754,12 +866,16 @@ class SwapTaskPersistenceServiceTest {
     }
 
     private void overwritePendingFile() throws Exception {
-        Object files = field(SwapTaskPersistenceService.class, "externalTaskPersistenceService").get(service);
-        Object pending = field(ExternalTaskFileSystemPersistenceService.class, "pendingFsService").get(files);
-        try (RandomAccessFile file = new RandomAccessFile((File) field(LocalDiskFsService.class, "file").get(pending), "rw")) {
+        try (RandomAccessFile file = new RandomAccessFile(getFile("pendingFsService"), "rw")) {
             file.seek(1000);
             file.write(new byte[1000]);
         }
+    }
+
+    private File getFile(String name) throws Exception {
+        Object files = field(SwapTaskPersistenceService.class, "externalTaskPersistenceService").get(service);
+        Object file = field(ExternalTaskFileSystemPersistenceService.class, name).get(files);
+        return (File) field(LocalDiskFsService.class, "file").get(file);
     }
 
     private void tenMinutesLater() throws Exception {
@@ -807,6 +923,7 @@ class SwapTaskPersistenceServiceTest {
         private final AtomicInteger failures = new AtomicInteger();
         private final AtomicReference<Runnable> afterWriting = new AtomicReference<>();
         private final AtomicReference<Runnable> afterReading = new AtomicReference<>();
+        private final AtomicReference<Runnable> afterReadingAll = new AtomicReference<>();
         private final AtomicReference<Runnable> whileClosing = new AtomicReference<>();
         private volatile Throwable readFailure;
         private volatile Throwable writeFailure;
@@ -839,7 +956,9 @@ class SwapTaskPersistenceServiceTest {
 
         @Override
         public void readAllLines(Consumer<String> consumer) throws IOException {
+            failIfNecessary(readFailure);
             file.readAllLines(consumer);
+            Optional.ofNullable(afterReadingAll.getAndSet(null)).ifPresent(Runnable::run);
         }
 
         @Override

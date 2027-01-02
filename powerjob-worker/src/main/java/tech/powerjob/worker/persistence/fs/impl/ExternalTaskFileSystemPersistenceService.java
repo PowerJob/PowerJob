@@ -112,8 +112,7 @@ public class ExternalTaskFileSystemPersistenceService implements ExternalTaskPer
     }
 
     @Override
-    @SneakyThrows
-    public void readAllFinishedTask(Consumer<TaskDO> consumer) {
+    public void readAllFinishedTask(Consumer<TaskDO> consumer) throws IOException {
         resultFsService.readAllLines(finishedStr -> str2TaskDoList(finishedStr).forEach(consumer));
     }
 

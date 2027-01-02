@@ -52,6 +52,10 @@ public class SystemInstanceResult {
      */
     public static final String SUB_TASKS_LOST = "%d sub tasks were not executed, because they can't be read from the file: %s";
     /**
+     * 子任务过多时，一部分结果保存在文件里，但已经无法读取
+     */
+    public static final String SUB_TASK_RESULTS_LOST = "%d results of sub tasks were not reduced, because they can't be read from the file: %s";
+    /**
      * 未知错误
      */
     public static final String UNKNOWN_BUG = "unknown bug";

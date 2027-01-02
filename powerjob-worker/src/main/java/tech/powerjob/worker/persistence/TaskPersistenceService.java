@@ -76,7 +76,7 @@ public interface TaskPersistenceService {
     boolean hasSubTasks(TaskDO parentTask);
 
     /**
-     * 任务是否已经丢失，无法再执行。此时实例只能失败
+     * 任务或者它们的结果是否已经丢失，无法再执行或者汇总。此时实例只能失败
      *
      * @return 丢失的数量和原因，没有丢失时为空
      */
